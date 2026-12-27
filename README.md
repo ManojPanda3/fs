@@ -1,61 +1,184 @@
-## fs:  Lightning-Fast File Search with z-Algorithm 🚀
+# fs — fast recursive file search
 
-**fs** is a command-line tool designed for quick and efficient file searching. It employs the powerful **z-Algorithm** for string matching, offering blazing-fast results. ⚡
+`fs` is a recursive file searcher for the command line. It combines a
+parallel directory walker, smart-case matching, ignore-file support, and a
+fixed-size traversal engine designed to keep memory use predictable.
 
-**Forget about sluggish searches, fs is here to rescue you!**
+Plain patterns use fast fuzzy subsequence matching by default. Patterns with
+regular-expression syntax use Vectorscan (Hyperscan-compatible) matching, and
+`-g` switches to glob matching.
 
-![fs-demo](https://i.imgur.com/ZaC0QmF.png)
+```console
+$ fs readme
+src/README.md
+docs/README.md
 
-As you can see from the image, `fs` (using the z-Algorithm) significantly outperforms the traditional `find` command, demonstrating its lightning-fast nature.
+$ fs '*.c' -g --type file
+src/args.c
+src/dir_stack.c
+src/main.c
+src/output.c
+src/regex.c
+src/search.c
 
-### How to Use
-
-```bash
-fs [file to search...] [options...] [argsOfOptions...] 
+$ fs '^src/.*\.c$' -p
+src/args.c
+src/dir_stack.c
+src/main.c
+src/output.c
+src/regex.c
+src/search.c
 ```
 
-**Basic Usage:**
+## Features
 
-* **`fs [file]`:** Searches for the specified file in the current directory.
-* **`fs [file] -d [...dir]`:** Searches for the specified file within the provided directories.
-* **`fs [file] -d [...dir] -s`:**  Enables **strict mode**. This prevents fs from skipping hidden folders, `.git` directories, and other commonly ignored folders like `node_modules`, `vendor`, `tmp`, `coverage`, `target`, and `build`.  Be warned, strict mode might slow down the search process.
-* **`fs [regex] -r`:** Searches for the file using the specified regular expression.
+- **Parallel recursive traversal** — lazy worker threads (up to 64) draining a
+  shared depth-aware directory stack.
+- **Three matching modes**
+  - Fuzzy subsequence matching for plain patterns (`fs rdme` matches `README.md`)
+  - Vectorscan regex matching when the pattern contains regex syntax
+  - Glob matching with `-g` / `--glob`
+- **Smart case** by default; override with `-s/--case-sensitive` or
+  `-i/--ignore-case`.
+- **Full-path matching** with `-p/--full-path` (relative path).
+- **Ignore files** — `.gitignore`, `.ignore`, and `.fdignore` per directory,
+  global Git ignore files, and custom `--ignore-file` files.
+- **Hidden/no-ignore controls** — `-H`, `-I`, and `-u`.
+- **Sensible default ignores** — hidden files and common noise directories
+  such as `.git`, `node_modules`, `build`, and `target`.
+- **Filters** — type, extension, size, modification time, and result limit.
+- **Safe symlink traversal** — `-L` follows symlinks with fixed-table cycle
+  detection.
+- **Output controls** — absolute paths, NUL-separated output, color modes, and
+  `LS_COLORS` support (including extension colors).
+- **Command execution** — `-x` per match and `-X` in one batch.
+- **Predictable memory design** — no per-entry heap allocation in the search
+  path; fixed buffers and tables for traversal, ignore rules, and cycle
+  detection.
 
-**Examples:**
+## Install / build
 
-* Find a file named `index.html` in the current directory: `fs index.html`
-* Find a file named `README.md` within `/home/user/projects` and `/home/user/documents`: `fs README.md -d /home/user/projects /home/user/documents`
-* Find a file named `config.json` in the current directory, including hidden files and ignored directories: `fs config.json -s`
-* Find files that start with "config" and end with ".json" using regular expression: `fs -r "^config.*\.json$"`
+### Requirements
 
-**Key Features:**
+- CMake 3.16 or newer
+- A C/C++ compiler (GCC, Clang, or MSVC)
+- POSIX threads on Linux/macOS (Win32 threads on Windows)
+- Network access on the first configure because CMake fetches Vectorscan
 
-* **🚀 Fast and Efficient:**  Leverages the z-Algorithm for rapid string matching.
-* **🔍 Regex Support:**  Supports regular expressions (using `pcre2`) for advanced search patterns using the `-r` flag.
-* **🗃️ Recursive Directory Traversal:**  Efficiently scans through entire directory structures.
-* **🚫 Strict Mode:**  Option to include hidden folders and ignored directories in the search using the `-s` flag.
-* **🖥️ Single-Threaded:**  Currently runs on a single thread, but multi-threading support is planned for future releases.
-
-**Building:**
-
-fs is built using `pcre2` for regular expression support and uses CMake as the build system.  You can install pcre2 on your system and build fs using make.
+### Build
 
 ```bash
-# Install pcre2 (e.g., on Ubuntu)
-sudo apt-get install libpcre2-dev
+cmake -B build -S . -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+```
 
-# Build fs
+The binary is written to `build/fs` (or `build/fs.exe` on Windows).
+
+The included `Makefile` wraps the same commands:
+
+```bash
 make
 ```
 
-**Current Build Support:**
+## Usage
 
-* **Linux (x86, ARM):**  Builds are currently available for Linux systems with x86 and ARM architectures.
+```text
+fs PATTERN [OPTIONS]
+```
 
-**Get Started:**
+The search pattern is the first argument; options follow it.
 
-1. **Clone the repository:** `git clone [repo URL]`
-2. **Build:**  Follow the building instructions above.
-3. **Run:** `./fs [file]`
+### Common examples
 
-**Let us know your feedback and suggestions to help us improve fs!**
+```bash
+# Fuzzy subsequence search (smart case)
+fs rdme
+
+# Regex search
+fs '^test_.*\.c$'
+
+# Glob search
+fs '*.c' -g
+fs 'src/**/*.c' -g
+
+# Match against the relative path
+fs '^src/.*\.c$' -p
+
+# Filter by type and extension
+fs '.' -t l
+fs '*.c' -g -e c
+
+# Filter by size and modification time
+fs '.' --size +10m --changed-within 7d
+fs '.' --size -1k --changed-before 30d
+
+# Include hidden files, ignore files, or everything
+fs '.' -H
+fs '.' -I
+fs '.' -u
+
+# Absolute paths, NUL separators, and result limits
+fs '*.log' -g -a
+fs '*.log' -g -0
+fs '*.c' -g --max-results 10
+
+# Execute commands for matches
+fs '*.tmp' -g -x rm -- {}
+fs '*.log' -g -X wc -l
+```
+
+## Matching behavior
+
+| Pattern type | Trigger | Behavior |
+|---|---|---|
+| Fuzzy | Plain text without regex metacharacters | Characters must appear in order as a subsequence |
+| Regex | Pattern contains `. ^ $ * + ? ( ) [ ] { } | \` | Vectorscan scan on the filename, or relative path with `-p` |
+| Glob | `-g` / `--glob` | `*`, `?`, `**`, `[...]`, `[!...]`; patterns containing `/` match the relative path |
+
+Smart case is enabled by default: a pattern with no uppercase characters is
+matched case-insensitively; a pattern containing uppercase is matched
+case-sensitively. Use `-s` or `-i` to force a mode.
+
+## Default ignores
+
+Unless `--no-ignore` (`-I`) is set, `fs` skips:
+
+- Hidden entries (unless `-H` is set)
+- Built-in noise directories:
+  `.git`, `node_modules`, `vendor`, `tmp`, `coverage`, `target`, `build`,
+  `dist`, `venv`, `__pycache__`
+- Rules from `.gitignore`, `.ignore`, and `.fdignore` in each directory
+- Global Git ignore files and `.git/info/exclude`
+- Extra files passed with `--ignore-file <PATH>`
+
+Ignore syntax supports blank lines, `#` comments, `!` negation, trailing `/`
+for directories, leading `/` anchoring, `*`, `?`, `**`, and character classes.
+
+## Command execution
+
+- `-x, --exec <CMD...>` runs the command once per match. `{}` is replaced by
+  the matched path; if `{}` is omitted, the path is appended. Everything after
+  `-x` is treated as the command.
+- `-X, --exec-batch <CMD...>` collects all matches and runs the command once.
+  Each `{}` is expanded to all matched paths; otherwise all paths are appended.
+  The command is not run when there are no matches.
+
+## Documentation
+
+- [CLI reference](docs/CLI.md)
+- [Architecture and implementation notes](docs/ARCHITECTURE.md)
+- [Benchmarks](docs/BENCHMARKS.md)
+- [Documentation index](docs/README.md)
+
+## Platform support
+
+- **Linux** — direct `getdents64(2)` directory reading, pthread workers.
+- **macOS** — `readdir(3)` traversal, pthread workers.
+- **Windows** — `FindFirstFileA` traversal, Win32 threads and critical
+  sections.
+
+The Linux path is the primary development and benchmark target.
+
+## License
+
+See [LICENSE](LICENSE).

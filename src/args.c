@@ -10,7 +10,7 @@
 
 void print_help(void)
 {
-  fputs("Usage: fs [OPTIONS] PATTERN\n"
+  fputs("Usage: fs PATTERN [OPTIONS]\n"
         "\n"
         "Search the current directory recursively for files matching PATTERN.\n"
         "Patterns use smart case and regex syntax, glob with -g, or fast fuzzy\n"
@@ -49,7 +49,7 @@ void print_help(void)
         "\n"
         "Examples:\n"
         "  fs readme\n"
-        "  fs -g '*.c' --type file\n"
+        "  fs '*.c' -g --type file\n"
         "  fs '^src$' --type dir --hidden\n"
         "  fs logs --size +10m --changed-within 7d\n"
         "  fs '.*\\.tmp$' -x rm -- {}\n"
