@@ -49,8 +49,9 @@ src/search.c
 - **Filters** — type, extension, size, modification time, and result limit.
 - **Safe symlink traversal** — `-L` follows symlinks with fixed-table cycle
   detection.
-- **Output controls** — absolute paths, NUL-separated output, color modes, and
-  `LS_COLORS` support (including extension colors).
+- **Output controls** — absolute paths, NUL-separated output, color modes,
+  a built-in fd-style color palette for common file types/extensions, and
+  `LS_COLORS` overrides.
 - **Command execution** — `-x` per match and `-X` in one batch.
 - **Predictable memory design** — no per-entry heap allocation in the search
   path; fixed buffers and tables for traversal, ignore rules, and cycle
@@ -83,10 +84,12 @@ make
 ## Usage
 
 ```text
-fs PATTERN [OPTIONS]
+fs [PATTERN] [OPTIONS]
 ```
 
-The search pattern is the first argument; options follow it.
+The search pattern is the first argument when present; options follow it.
+Omitting the pattern (`fs`) or passing an empty one (`fs ""`) matches every
+entry.
 
 ### Common examples
 

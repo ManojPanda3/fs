@@ -53,7 +53,8 @@
 #define IGNORE_GROUP_TABLE 512
 #define IGNORE_PATTERN_MAX 256
 #define IGNORE_BASE_MAX 512
-#define MAX_EXT_COLOR_RULES 64
+#define MAX_EXT_COLOR_RULES 128
+#define MAX_NAME_COLOR_RULES 32
 #define EXT_NAME_MAX 24
 
 enum EntryKind {
@@ -92,17 +93,24 @@ struct color_ext_rule {
   char color[COLOR_FIELD_SIZE];
 };
 
+struct color_name_rule {
+  char name[EXT_NAME_MAX];
+  char color[COLOR_FIELD_SIZE];
+};
+
 struct color_theme {
-  char                  dir[COLOR_FIELD_SIZE];
-  char                  link[COLOR_FIELD_SIZE];
-  char                  exec[COLOR_FIELD_SIZE];
-  char                  fifo[COLOR_FIELD_SIZE];
-  char                  sock[COLOR_FIELD_SIZE];
-  char                  dev[COLOR_FIELD_SIZE];
-  char                  file[COLOR_FIELD_SIZE];
-  char                  reset[COLOR_FIELD_SIZE];
-  struct color_ext_rule exts[MAX_EXT_COLOR_RULES];
-  int                   ext_count;
+  char                   dir[COLOR_FIELD_SIZE];
+  char                   link[COLOR_FIELD_SIZE];
+  char                   exec[COLOR_FIELD_SIZE];
+  char                   fifo[COLOR_FIELD_SIZE];
+  char                   sock[COLOR_FIELD_SIZE];
+  char                   dev[COLOR_FIELD_SIZE];
+  char                   file[COLOR_FIELD_SIZE];
+  char                   reset[COLOR_FIELD_SIZE];
+  struct color_ext_rule  exts[MAX_EXT_COLOR_RULES];
+  int                    ext_count;
+  struct color_name_rule names[MAX_NAME_COLOR_RULES];
+  int                    name_count;
 };
 
 enum IgnoreMatchKind {
@@ -205,20 +213,149 @@ static void set_ansi_code(char* dst, size_t dst_size, const char* code)
   snprintf(dst, dst_size, "\x1b[%sm", code);
 }
 
+static void set_ext_color(struct color_theme* theme, const char* ext,
+                          const char* code)
+{
+  size_t len= strlen(ext);
+  if(len == 0 || len >= EXT_NAME_MAX) return;
+  for(int i= 0; i < theme->ext_count; ++i) {
+    if(strcmp(theme->exts[i].ext, ext) == 0) {
+      set_ansi_code(theme->exts[i].color, COLOR_FIELD_SIZE, code);
+      return;
+    }
+  }
+  if(theme->ext_count >= MAX_EXT_COLOR_RULES) return;
+  struct color_ext_rule* rule= &theme->exts[theme->ext_count++];
+  memcpy(rule->ext, ext, len + 1);
+  set_ansi_code(rule->color, sizeof(rule->color), code);
+}
+
+static void set_name_color(struct color_theme* theme, const char* name,
+                           const char* code)
+{
+  size_t len= strlen(name);
+  if(len == 0 || len >= EXT_NAME_MAX) return;
+  if(theme->name_count >= MAX_NAME_COLOR_RULES) return;
+  struct color_name_rule* rule= &theme->names[theme->name_count++];
+  memcpy(rule->name, name, len + 1);
+  set_ansi_code(rule->color, sizeof(rule->color), code);
+}
+
+static void init_builtin_colors(struct color_theme* theme)
+{
+  // Built-in palette used when LS_COLORS is absent (common in fish) or does
+  // not define a given extension. LS_COLORS entries loaded below override it.
+  set_ext_color(theme, "md", "38;5;185");
+  set_ext_color(theme, "markdown", "38;5;185");
+  set_ext_color(theme, "rst", "38;5;185");
+  set_ext_color(theme, "txt", "38;5;249");
+  set_ext_color(theme, "c", "38;5;149");
+  set_ext_color(theme, "cc", "38;5;149");
+  set_ext_color(theme, "cpp", "38;5;149");
+  set_ext_color(theme, "cxx", "38;5;149");
+  set_ext_color(theme, "h", "38;5;81");
+  set_ext_color(theme, "hh", "38;5;81");
+  set_ext_color(theme, "hpp", "38;5;81");
+  set_ext_color(theme, "hxx", "38;5;81");
+  set_ext_color(theme, "py", "38;5;221");
+  set_ext_color(theme, "js", "38;5;221");
+  set_ext_color(theme, "jsx", "38;5;221");
+  set_ext_color(theme, "mjs", "38;5;221");
+  set_ext_color(theme, "cjs", "38;5;221");
+  set_ext_color(theme, "ts", "38;5;221");
+  set_ext_color(theme, "tsx", "38;5;221");
+  set_ext_color(theme, "go", "38;5;216");
+  set_ext_color(theme, "rs", "38;5;216");
+  set_ext_color(theme, "java", "38;5;216");
+  set_ext_color(theme, "kt", "38;5;216");
+  set_ext_color(theme, "swift", "38;5;216");
+  set_ext_color(theme, "rb", "38;5;204");
+  set_ext_color(theme, "php", "38;5;204");
+  set_ext_color(theme, "pl", "38;5;204");
+  set_ext_color(theme, "sh", "38;5;149");
+  set_ext_color(theme, "bash", "38;5;149");
+  set_ext_color(theme, "zsh", "38;5;149");
+  set_ext_color(theme, "fish", "38;5;149");
+  set_ext_color(theme, "lua", "38;5;81");
+  set_ext_color(theme, "sql", "38;5;213");
+  set_ext_color(theme, "json", "38;5;114");
+  set_ext_color(theme, "yaml", "38;5;114");
+  set_ext_color(theme, "yml", "38;5;114");
+  set_ext_color(theme, "toml", "38;5;114");
+  set_ext_color(theme, "ini", "38;5;114");
+  set_ext_color(theme, "conf", "38;5;114");
+  set_ext_color(theme, "cfg", "38;5;114");
+  set_ext_color(theme, "xml", "38;5;114");
+  set_ext_color(theme, "cmake", "38;5;81");
+  set_ext_color(theme, "html", "38;5;213");
+  set_ext_color(theme, "htm", "38;5;213");
+  set_ext_color(theme, "css", "38;5;213");
+  set_ext_color(theme, "scss", "38;5;213");
+  set_ext_color(theme, "sass", "38;5;213");
+  set_ext_color(theme, "lock", "38;5;245");
+  set_ext_color(theme, "log", "38;5;245");
+  set_ext_color(theme, "tmp", "38;5;245");
+  set_ext_color(theme, "bak", "38;5;245");
+  set_ext_color(theme, "patch", "38;5;114");
+  set_ext_color(theme, "diff", "38;5;114");
+  set_ext_color(theme, "zip", "1;38;5;203");
+  set_ext_color(theme, "tar", "1;38;5;203");
+  set_ext_color(theme, "gz", "1;38;5;203");
+  set_ext_color(theme, "bz2", "1;38;5;203");
+  set_ext_color(theme, "xz", "1;38;5;203");
+  set_ext_color(theme, "zst", "1;38;5;203");
+  set_ext_color(theme, "7z", "1;38;5;203");
+  set_ext_color(theme, "rar", "1;38;5;203");
+  set_ext_color(theme, "pdf", "1;38;5;203");
+  set_ext_color(theme, "png", "38;5;213");
+  set_ext_color(theme, "jpg", "38;5;213");
+  set_ext_color(theme, "jpeg", "38;5;213");
+  set_ext_color(theme, "gif", "38;5;213");
+  set_ext_color(theme, "svg", "38;5;213");
+  set_ext_color(theme, "webp", "38;5;213");
+  set_ext_color(theme, "bmp", "38;5;213");
+  set_ext_color(theme, "ico", "38;5;213");
+  set_ext_color(theme, "avif", "38;5;213");
+  set_ext_color(theme, "mp3", "38;5;204");
+  set_ext_color(theme, "flac", "38;5;204");
+  set_ext_color(theme, "wav", "38;5;204");
+  set_ext_color(theme, "ogg", "38;5;204");
+  set_ext_color(theme, "mp4", "38;5;204");
+  set_ext_color(theme, "mkv", "38;5;204");
+  set_ext_color(theme, "mov", "38;5;204");
+  set_ext_color(theme, "avi", "38;5;204");
+  set_ext_color(theme, "webm", "38;5;204");
+
+  set_name_color(theme, "Makefile", "38;5;149");
+  set_name_color(theme, "makefile", "38;5;149");
+  set_name_color(theme, "GNUmakefile", "38;5;149");
+  set_name_color(theme, "CMakeLists.txt", "38;5;149");
+  set_name_color(theme, "Dockerfile", "38;5;81");
+  set_name_color(theme, "Containerfile", "38;5;81");
+  set_name_color(theme, "LICENSE", "38;5;249");
+  set_name_color(theme, "LICENCE", "38;5;249");
+  set_name_color(theme, "COPYING", "38;5;249");
+  set_name_color(theme, "NOTICE", "38;5;249");
+  set_name_color(theme, "Justfile", "38;5;149");
+  set_name_color(theme, "Rakefile", "38;5;149");
+  set_name_color(theme, "Gemfile", "38;5;149");
+}
+
 static void init_color_theme(struct color_theme* theme)
 {
   memset(theme, 0, sizeof(*theme));
-  set_ansi_code(theme->dir, sizeof(theme->dir), "01;34");
-  set_ansi_code(theme->link, sizeof(theme->link), "01;36");
-  set_ansi_code(theme->exec, sizeof(theme->exec), "01;32");
-  set_ansi_code(theme->fifo, sizeof(theme->fifo), "33");
-  set_ansi_code(theme->sock, sizeof(theme->sock), "01;35");
-  set_ansi_code(theme->dev, sizeof(theme->dev), "01;33");
+  set_ansi_code(theme->dir, sizeof(theme->dir), "38;5;81");
+  set_ansi_code(theme->link, sizeof(theme->link), "38;5;51");
+  set_ansi_code(theme->exec, sizeof(theme->exec), "1;38;5;203");
+  set_ansi_code(theme->fifo, sizeof(theme->fifo), "38;5;185");
+  set_ansi_code(theme->sock, sizeof(theme->sock), "38;5;213");
+  set_ansi_code(theme->dev, sizeof(theme->dev), "38;5;220");
   set_ansi_code(theme->file, sizeof(theme->file), "");
   snprintf(theme->reset, sizeof(theme->reset), "\x1b[0m");
+  init_builtin_colors(theme);
 
   const char* env= getenv("LS_COLORS");
-  if(env == NULL) return;
+  if(env == NULL || env[0] == '\0') return;
 
   const char* pos= env;
   while(*pos) {
@@ -257,14 +394,11 @@ static void init_color_theme(struct color_theme* theme)
           if(dst != NULL) set_ansi_code(dst, COLOR_FIELD_SIZE, code);
         } else if(key_len > 2 && pos[0] == '*' && pos[1] == '.') {
           size_t ext_len= key_len - 2;
-          if(ext_len < EXT_NAME_MAX &&
-             theme->ext_count < MAX_EXT_COLOR_RULES) {
-            struct color_ext_rule* rule=
-                &theme->exts[theme->ext_count];
-            memcpy(rule->ext, pos + 2, ext_len);
-            rule->ext[ext_len]= '\0';
-            set_ansi_code(rule->color, sizeof(rule->color), code);
-            theme->ext_count++;
+          if(ext_len < EXT_NAME_MAX) {
+            char ext[EXT_NAME_MAX];
+            memcpy(ext, pos + 2, ext_len);
+            ext[ext_len]= '\0';
+            set_ext_color(theme, ext, code);
           }
         }
       }
@@ -288,13 +422,21 @@ static const char* entry_color(const struct color_theme* theme,
   case ENTRY_CHAR: color= theme->dev; break;
   case ENTRY_FILE:
     if(!info->executable && name != NULL) {
-      const char* dot= strrchr(name, '.');
-      if(dot != NULL && dot != name) {
-        dot++;
-        for(int i= 0; i < theme->ext_count; ++i) {
-          if(strcmp(dot, theme->exts[i].ext) == 0) {
-            color= theme->exts[i].color;
-            break;
+      for(int i= 0; i < theme->name_count; ++i) {
+        if(strcmp(name, theme->names[i].name) == 0) {
+          color= theme->names[i].color;
+          break;
+        }
+      }
+      if(color == NULL) {
+        const char* dot= strrchr(name, '.');
+        if(dot != NULL && dot != name) {
+          dot++;
+          for(int i= 0; i < theme->ext_count; ++i) {
+            if(strcmp(dot, theme->exts[i].ext) == 0) {
+              color= theme->exts[i].color;
+              break;
+            }
           }
         }
       }

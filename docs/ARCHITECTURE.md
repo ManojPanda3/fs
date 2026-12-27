@@ -156,10 +156,11 @@ directories are skipped to avoid unbounded traversal.
 
 - Output is buffered per worker in 32 KiB chunks.
 - Lines are emitted with a configurable terminator (`\n` or `\0`).
-- ANSI color codes are selected by entry kind:
-  directories, symlinks, executables, FIFOs, sockets, devices, regular files.
+- ANSI color codes are selected by entry kind and, for regular files, a
+  built-in palette of common extensions and filenames (fixed tables of 128
+  extension rules and 32 name rules).
 - `LS_COLORS` parsing supports two-character type keys, reset (`rs`), and
-  `*.ext` extension color rules.
+  `*.ext` extension color rules, overriding matching built-in colors.
 - Color auto-detection honors `NO_COLOR` and `isatty(STDOUT_FILENO)`.
 
 ## Command execution

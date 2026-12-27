@@ -1,11 +1,12 @@
 # CLI reference
 
 ```text
-fs PATTERN [OPTIONS]
+fs [PATTERN] [OPTIONS]
 ```
 
-`PATTERN` must be the first argument. It may be at most 1024 characters.
-Searching starts in the current working directory.
+`PATTERN` is the first argument when present and may be at most 1024
+characters. If `PATTERN` is omitted or empty (`fs` or `fs ""`), every entry
+matches. Searching starts in the current working directory.
 
 ## Matching modes
 
@@ -175,8 +176,11 @@ Color behavior:
 - `auto` enables color only when stdout is a TTY and `NO_COLOR` is unset
 - `always` forces color
 - `never` disables color
-- `LS_COLORS` is parsed for `di`, `ln`, `ex`, `pi`, `so`, `bd`, `cd`, `fi`,
-  `rs`, and `*.ext=...` rules
+- A built-in palette colors directories, links, executables, common source
+  and document extensions, and common filenames even when `LS_COLORS` is unset
+  (for example in fish)
+- `LS_COLORS` overrides built-in colors for `di`, `ln`, `ex`, `pi`, `so`, `bd`,
+  `cd`, `fi`, `rs`, and `*.ext=...` rules
 - Output uses ANSI escape codes and the configured reset code
 
 Output order is not guaranteed when multiple workers are active.

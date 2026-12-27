@@ -10,11 +10,12 @@
 
 void print_help(void)
 {
-  fputs("Usage: fs PATTERN [OPTIONS]\n"
+  fputs("Usage: fs [PATTERN] [OPTIONS]\n"
         "\n"
         "Search the current directory recursively for files matching PATTERN.\n"
         "Patterns use smart case and regex syntax, glob with -g, or fast fuzzy\n"
         "subsequence matching when no regex/glob syntax is present.\n"
+        "If PATTERN is omitted or empty, every entry matches.\n"
         "\n"
         "Options:\n"
         "  -t, --type <TYPE>       Filter by type: f,file d,dir l,symlink x,exec\n"
@@ -254,8 +255,9 @@ int get_args(struct arg_processed* argout, int argc, char** argv)
   argout->size_max= ULLONG_MAX;
 
   if(argc < 2) {
-    fprintf(stderr, "please provide the search regex\n");
-    return 1;
+    // No pattern behaves like an empty pattern: match every entry.
+    argout->search_regex= (char*)"";
+    return 0;
   }
 
   if(strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0) {
