@@ -5,7 +5,7 @@ parallel directory walker, smart-case matching, ignore-file support, and a
 fixed-size traversal engine designed to keep memory use predictable.
 
 Plain patterns use fast fuzzy subsequence matching by default. Patterns with
-regular-expression syntax use Vectorscan (Hyperscan-compatible) matching, and
+regular-expression syntax use a lightweight built-in linear-time matcher, and
 `-g` switches to glob matching.
 
 ```console
@@ -36,7 +36,7 @@ src/search.c
   shared depth-aware directory stack.
 - **Three matching modes**
   - Fuzzy subsequence matching for plain patterns (`fs rdme` matches `README.md`)
-  - Vectorscan regex matching when the pattern contains regex syntax
+  - Linear-time NFA regex matching when the pattern contains regex syntax
   - Glob matching with `-g` / `--glob`
 - **Smart case** by default; override with `-s/--case-sensitive` or
   `-i/--ignore-case`.
@@ -62,9 +62,11 @@ src/search.c
 ### Requirements
 
 - CMake 3.16 or newer
-- A C/C++ compiler (GCC, Clang, or MSVC)
+- A C compiler (GCC, Clang, or MSVC)
 - POSIX threads on Linux/macOS (Win32 threads on Windows)
-- Network access on the first configure because CMake fetches Vectorscan
+
+There are no regex-library dependencies and no network access is needed during
+configure or build.
 
 ### Build
 
@@ -135,12 +137,17 @@ fs '*.log' -g -X wc -l
 | Pattern type | Trigger | Behavior |
 |---|---|---|
 | Fuzzy | Plain text without regex metacharacters | Characters must appear in order as a subsequence |
-| Regex | Pattern contains `. ^ $ * + ? ( ) [ ] { } | \` | Vectorscan scan on the filename, or relative path with `-p` |
+| Regex | Pattern contains `. ^ $ * + ? ( ) [ ] { } | \` | Linear-time NFA match on the filename, or relative path with `-p` |
 | Glob | `-g` / `--glob` | `*`, `?`, `**`, `[...]`, `[!...]`; patterns containing `/` match the relative path |
 
 Smart case is enabled by default: a pattern with no uppercase characters is
 matched case-insensitively; a pattern containing uppercase is matched
 case-sensitively. Use `-s` or `-i` to force a mode.
+
+The regex engine supports `.`, `^`, `$`, `*`, `+`, `?`, `{m,n}`, grouping,
+alternation, character classes, POSIX classes, and common escapes such as
+`\d`, `\w`, `\s`, and `\b`. It is linear-time and does not support
+backreferences, look-around, or possessive quantifiers.
 
 ## Default ignores
 

@@ -1,7 +1,6 @@
 #ifndef FS_ARGS_H
 #define FS_ARGS_H
 
-#include <hs.h>
 #include <stdbool.h>
 
 #define MAX_EXTENSIONS   64
@@ -9,6 +8,9 @@
 
 enum ColorMode { COLOR_AUTO, COLOR_ALWAYS, COLOR_NEVER };
 enum CaseMode { CASE_SMART, CASE_SENSITIVE, CASE_INSENSITIVE };
+
+struct fs_regex;
+struct fs_regex_scratch;
 
 enum TypeFilter {
   FILTER_FILE       = 1u << 0,
@@ -61,8 +63,8 @@ struct arg_processed {
   int    exec_argc;
   bool   exec_batch;
 
-  hs_database_t* db;
-  hs_scratch_t*  scratch;
+  struct fs_regex*         regex;
+  struct fs_regex_scratch* scratch;
 };
 
 void print_help(void);

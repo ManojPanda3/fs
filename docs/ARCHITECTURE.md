@@ -14,7 +14,7 @@ src/
   dir_stack.c   stack push/pop implementation
   main.c        program startup
   output.c      buffered stdout writer
-  regex.c       Vectorscan compile/scan, fuzzy matcher, glob matcher
+  regex.c       built-in regex compiler/NFA matcher, fuzzy and glob matchers
   search.c      traversal, ignore engine, threading, filters, exec, color
 ```
 
@@ -24,7 +24,7 @@ src/
 main
  ├─ get_args()             parse CLI into struct arg_processed
  ├─ process_args()         print help if requested
- ├─ compile_regex()        pick fuzzy/regex/glob; compile Vectorscan database
+ ├─ compile_regex()        pick fuzzy/regex/glob; compile regex NFA
  ├─ reg_search()
  │    ├─ initialize shared state, ignore store, queue, locks
  │    ├─ load global/custom ignore files
@@ -59,11 +59,11 @@ Each worker owns:
 
 - A 32 KiB output buffer (`struct out_buf`)
 - A 32 KiB raw directory-read buffer
-- A per-thread Vectorscan scratch space allocated once from the shared
-  read-only database
+- A per-thread regex scratch workspace allocated once from the shared,
+  read-only compiled NFA
 
-Vectorscan scratch space is not thread-safe, so each worker receives its own
-scratch while the compiled database is shared.
+Scratch workspace is not shared between workers, so regex matching allocates
+nothing and has no cross-thread mutable state.
 
 ## Traversal backends
 
@@ -100,16 +100,25 @@ scratch while the compiled database is shared.
 with `tolower`. It is used when the pattern has no regex metacharacters and
 `-g` is not set.
 
-### Vectorscan regex
+### Built-in regex engine
 
-`compile_regex()` compiles one database with:
+`compile_regex()` parses the pattern into an AST, compiles it to a compact
+Thompson NFA instruction array, and shares the resulting immutable program
+across workers. The parser supports the common PCRE-style subset needed for
+file-name and path matching: literals, `.`, anchors, groups, alternation,
+character/POSIX classes, escapes, and bounded or unbounded quantifiers.
 
-- `HS_MODE_BLOCK`
-- `HS_FLAG_DOTALL`
-- `HS_FLAG_CASELESS` when smart-case or `-i` selects case-insensitive matching
+Matching simulates the NFA with a per-worker scratch workspace:
 
-Each `hs_scan` stops via callback on the first match. Scratch space is
-allocated per worker inside `worker_run()`.
+- linear time in text length times active NFA states; no backtracking
+- 256-bit character-class bitsets for classes and case folding
+- a scan-anywhere prefix loop only for unanchored patterns; patterns starting
+  with `^` match only from offset zero
+- fixed limits of 4096 AST nodes and 4096 NFA states, with static byte limits
+- matching is byte-oriented and DOTALL-style (`.` includes newline)
+
+No regex library is linked, which keeps the stripped binary around 63 KiB on
+Linux x86-64 while still handling short file names and paths efficiently.
 
 ### Glob
 
@@ -188,6 +197,6 @@ Traversal and filtering use fixed storage for predictable memory behavior:
 | Worker threads | 64 max |
 | `-x` command arguments | 256 max |
 
-Heap allocations occur for the Vectorscan database/scratch, per-worker thread
-stacks (managed by the OS/pthreads), and `-X` result paths. There are no
-per-entry heap allocations in the normal traversal/output path.
+Heap allocations occur for the compiled regex and per-worker regex scratch,
+per-worker thread stacks (managed by the OS/pthreads), and `-X` result paths.
+There are no per-entry heap allocations in the normal traversal/output path.

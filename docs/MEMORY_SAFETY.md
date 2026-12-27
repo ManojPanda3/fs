@@ -13,7 +13,7 @@ current guarantees and known limits.
 3. **Checked integer arithmetic** — parsed sizes, durations, allocations, and
    offsets are validated before use.
 4. **Safe parallelism** — shared mutable state is protected by mutexes or C11
-   atomics; thread-local buffers and Vectorscan scratch spaces are not shared.
+   atomics; thread-local buffers and regex scratch workspaces are not shared.
 5. **Safe process execution** — commands are invoked with `execvp`/`_spawnvp`
    argument arrays, not through a shell.
 
@@ -29,6 +29,8 @@ current guarantees and known limits.
 | Worker threads | 64 including the main worker |
 | Worker raw directory buffer | 32 KiB |
 | Worker output buffer | 32 KiB |
+| Worker regex scratch | at most 64 KiB per worker |
+| Compiled regex | 4096 AST nodes / 4096 NFA states max |
 | `-x` command arguments | 256 |
 | Search pattern | 1024 characters |
 | Extensions / ignore files | 64 / 32 |
@@ -83,8 +85,8 @@ dropping excess entries in extreme cases.
 
 Heap allocations are limited to:
 
-- Vectorscan database and per-worker scratch spaces (allocated at startup or
-  worker start, freed by `free_regex()` and worker teardown)
+- Compiled regex AST/NFA (allocated at startup, freed by `free_regex()`) and
+  per-worker regex scratch (allocated at worker start, freed at teardown)
 - Worker thread resources managed by pthreads or the Windows API
 - `-X` collected paths and command argument array
 - Temporary ignore-file stream buffers managed by libc `fopen`/`fdopen`
@@ -92,7 +94,7 @@ Heap allocations are limited to:
 All allocated resources are released on normal exit paths:
 
 - Worker scratch is freed when each worker exits
-- Vectorscan database and scratch are freed in `free_regex()`
+- Compiled regex and scratch are freed in `free_regex()` / worker teardown
 - Batch paths are freed after the batch command runs
 - File descriptors are closed on error and success paths
 - Queue and ignore mutexes/condition variables are destroyed after joins
@@ -112,8 +114,9 @@ All allocated resources are released on normal exit paths:
 ### Workers
 
 - Each worker has its own output buffer and raw directory-read buffer.
-- Each worker allocates its own Vectorscan scratch from the shared read-only
-  database. Vectorscan scratch spaces are never shared between threads.
+- Each worker allocates its own regex scratch for the shared read-only compiled
+  NFA. Scratch workspaces are never shared between threads, and regex matching
+  performs no heap allocation.
 - Result counting and early stop use C11 atomics (`result_count`,
   `abort_search`) with acquire/release ordering.
 
@@ -154,13 +157,14 @@ All allocated resources are released on normal exit paths:
 
 `fs` is not formally verified and does not use a memory-safe language for its
 own traversal code. Memory safety depends on the checks described above and on
-the correctness of the C standard library and Vectorscan.
+the correctness of the C standard library. The built-in regex parser and NFA
+simulator use fixed-capacity state arrays and per-match bounds checks; invalid
+or overly complex patterns are rejected before traversal starts.
 
 Recommended verification when changing code:
 
 ```bash
-# Typical ASan/UBSan build (may need to disable Vectorscan static options
-# depending on the platform/toolchain):
+# Typical ASan/UBSan build:
 cmake -B build-sanitize -S . -DCMAKE_BUILD_TYPE=Debug \
   -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
   -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
@@ -173,7 +177,8 @@ Test at least:
 - deeply nested and long paths near `PATH_MAX`
 - cyclic symlinks with `-L`
 - malformed and large ignore files
-- patterns at and beyond the 1024-character limit
+- patterns at and beyond the 1024-character limit, malformed regexes, and
+  patterns exceeding the NFA limits
 - `-X` with many matches and large argument counts
 - multiple threads (`-j 1`, default, `-j 64`) with `--max-results`
 - invalid options and missing/unreadable directories

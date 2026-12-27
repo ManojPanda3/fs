@@ -111,9 +111,9 @@ Measured in an empty directory with the same output redirection, five runs:
 | `fd` | `fd '.+'` | 14, 13, 13, 13, 13 |
 | `fdf` | `fdf '.+'` | 7, 9, 9, 7, 8 |
 
-`fs` startup is dominated by process startup and Vectorscan database
-compilation for regex patterns. For plain patterns that use fuzzy matching,
-the regex database is not compiled.
+`fs` startup is dominated by process startup and directory setup. Regex
+patterns are compiled to a small in-process NFA without loading an external
+regex library, and plain fuzzy/glob patterns skip regex compilation entirely.
 
 ## Notes
 

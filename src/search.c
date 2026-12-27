@@ -1615,9 +1615,10 @@ static void worker_run(struct search_shared* shared)
   out.terminator= local_args.print0 ? '\0' : '\n';
   local_args.scratch= NULL;
 
-  // Vectorscan scratch space is not thread-safe, so give each worker its own.
-  if(!local_args.use_fuzzy && local_args.db != NULL) {
-    if(hs_alloc_scratch(local_args.db, &local_args.scratch) != HS_SUCCESS) {
+  // Regex scratch space is per-worker; matching allocates nothing.
+  if(local_args.regex != NULL) {
+    local_args.scratch= regex_scratch_create(local_args.regex);
+    if(local_args.scratch == NULL) {
       queue_mark_failed(shared);
       return;
     }
@@ -1714,7 +1715,7 @@ static void worker_run(struct search_shared* shared)
   }
 
   if(out_flush(&out) != 0) queue_mark_failed(shared);
-  if(local_args.scratch) hs_free_scratch(local_args.scratch);
+  if(local_args.scratch) regex_scratch_destroy(local_args.scratch);
 }
 
 static void load_global_ignores(struct search_shared* shared)

@@ -26,18 +26,26 @@ containing uppercase are case-sensitive.
 
 ### Regex matching
 
-If `PATTERN` contains regex metacharacters, `fs` compiles it with Vectorscan
-and scans each candidate entry. Matching is against the basename by default,
-or the relative path with `-p`.
+If `PATTERN` contains regex metacharacters, `fs` compiles it with its built-in
+linear-time Thompson NFA engine and matches each candidate entry. Matching is
+against the basename by default, or the relative path with `-p`.
 
 ```bash
 fs '^src/.*\.c$' -p
 fs 'test_[0-9]+\.c$'
 ```
 
-Regex matching uses `HS_FLAG_DOTALL`. Smart-case adds `HS_FLAG_CASELESS` when
-the pattern has no uppercase characters. Patterns that can match the empty
-buffer are rejected by Vectorscan.
+Supported syntax includes `.`, `^`, `$`, `*`, `+`, `?`, `{m,n}`, `(...)`
+and `(?:...)`, alternation `|`, character classes `[...]` and POSIX classes
+such as `[[:digit:]]`, escapes `\d`, `\w`, `\s`, `\b`, `\xHH`, and
+`\Q...\E`. Lazy quantifiers are accepted. Matching is byte-oriented and `.`
+matches newline (DOTALL-style). Smart case makes lowercase-only patterns
+case-insensitive. Patterns that can match the empty string are allowed, so
+`fs '.*'` behaves like `fs ""`.
+
+Look-around, backreferences, and possessive quantifiers are not supported and
+produce an invalid-regex error. Patterns are limited to 1024 characters and
+4096 compiled NFA states.
 
 ### Glob matching
 
