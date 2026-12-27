@@ -1,28 +1,28 @@
-#include <string.h>
-#define PCRE2_CODE_UNIT_WIDTH 8
-#include <pcre2.h>
-#include <stdlib.h>
-
 #include "args.h"
-#include "fileIgnore.h"
-#include "fileSearch.h"
-#include "strMatch.h"
+#include "regex.h"
+#include "search.h"
 
+/**
+ * Rule 1: Never Allocate Heap memory for memory safety
+ */
 int main(int argc, char* argv[])
 {
-  ArgOutput argout= arg_setup(argc, argv);
+  struct arg_processed argout= {0};
+  argout.color_mode         = COLOR_AUTO;
+
+  if(get_args(&argout, argc, argv) == 1) goto exit_fail;
+  if(process_args(&argout) == 1) goto exit_fail;
   if(argout.is_help) {
-    print_help();
+    free_regex(&argout);
+    return 0;
   }
+  if(compile_regex(&argout) == 1) goto exit_fail;
+  if(reg_search(&argout) == 1) goto exit_fail;
 
-  if(argout.is_success == false) {
-    return EXIT_FAIL;
-  }
+  free_regex(&argout);
+  return 0;
 
-  pcre2_match_data* match_data;
-  pcre2_code*       regex= strMatch(argout.file, &match_data);
-  fileSearch(argout.path, argout.file, regex, match_data, argout.is_strict);
-  pcre2_match_data_free(match_data);
-  pcre2_code_free(regex);
-  return EXIT_SUCCESS;
+exit_fail:
+  free_regex(&argout);
+  return 1;
 }

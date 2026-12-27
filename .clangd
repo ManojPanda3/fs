@@ -1,0 +1,5 @@
+CompileFlags:
+  Add:
+    - -Iinclude
+    - -Ibuild/_deps/vectorscan-src/src
+    - -Ibuild/_deps/vectorscan-build

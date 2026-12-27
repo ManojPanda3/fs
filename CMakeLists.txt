@@ -1,23 +1,38 @@
-cmake_minimum_required(VERSION 3.10)
-project(fs)
+cmake_minimum_required(VERSION 3.16)
+project(fs C CXX)
 
-# Use pkg-config to find PCRE2
-find_package(PkgConfig REQUIRED)
-pkg_check_modules(PCRE2 REQUIRED libpcre2-8)
+include(FetchContent)
+set(CMAKE_BUILD_TYPE Release)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+if (USE_CPU_NATIVE AND FAT_RUNTIME)
+    message(FATAL_ERROR "Fat runtime is not compatible with Native CPU detection")
+endif()
 
-# Include the src directory for the .c includes
-include_directories(${CMAKE_CURRENT_SOURCE_DIR}/src)
-include_directories(${PCRE2_INCLUDE_DIRS})
+set(USE_CPU_NATIVE ON CACHE BOOL "" FORCE)
+set(FAT_RUNTIME OFF CACHE BOOL "" FORCE)
+set(BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(BUILD_BENCHMARKS OFF CACHE BOOL "" FORCE)
 
-# Collect source files
+FetchContent_Declare(
+    vectorscan
+    GIT_REPOSITORY https://github.com/VectorCamp/vectorscan.git
+    GIT_TAG        vectorscan/5.4.12
+    GIT_SHALLOW    TRUE
+    GIT_PROGRESS   TRUE
+)
+FetchContent_MakeAvailable(vectorscan)
+
+find_package(Threads REQUIRED)
+
 file(GLOB_RECURSE SRC_FILES "${CMAKE_CURRENT_SOURCE_DIR}/src/*.c")
-# Remove hash.c as it requires uthash which may not be installed
-list(REMOVE_ITEM SRC_FILES "${CMAKE_CURRENT_SOURCE_DIR}/src/hash.c")
-# Collect header files for IDE visibility
-file(GLOB_RECURSE HEADER_FILES "${CMAKE_CURRENT_SOURCE_DIR}/src/*.h")
+file(GLOB_RECURSE HEADER_FILES "${CMAKE_CURRENT_SOURCE_DIR}/include/*.h")
 
-# Create executable from all source files; headers are added so they appear in IDEs
 add_executable(fs ${SRC_FILES} ${HEADER_FILES})
 
-# Link against PCRE2
-target_link_libraries(fs ${PCRE2_LIBRARIES})
+target_include_directories(fs PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${vectorscan_SOURCE_DIR}/src
+    ${vectorscan_BINARY_DIR}
+)
+
+target_link_libraries(fs PRIVATE hs m Threads::Threads)
