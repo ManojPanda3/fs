@@ -28,6 +28,17 @@ below were collected on a warm page cache.
 
 ### Reproduce
 
+Use the bundled script (runs warm-ups, repeated measurements, result counts,
+min/median/mean/max, and command legends):
+
+```bash
+./benchmark.sh --dir /tmp/opencode/bench
+./benchmark.sh --dir /home/manoj/Projects --runs 7 --warmups 3
+./benchmark.sh --dir . --tools fs,fd --format csv > results.csv
+```
+
+Or run the commands manually:
+
 ```bash
 F=/home/manoj/Projects/fs/build/fs
 

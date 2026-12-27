@@ -167,8 +167,16 @@ for directories, leading `/` anchoring, `*`, `?`, `**`, and character classes.
 
 - [CLI reference](docs/CLI.md)
 - [Architecture and implementation notes](docs/ARCHITECTURE.md)
+- [Memory safety and robustness](docs/MEMORY_SAFETY.md)
 - [Benchmarks](docs/BENCHMARKS.md)
 - [Documentation index](docs/README.md)
+
+Run the bundled benchmark script on any directory:
+
+```bash
+./benchmark.sh --dir /path/to/project
+./benchmark.sh --dir . --runs 10 --format csv > results.csv
+```
 
 ## Platform support
 
