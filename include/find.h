@@ -10,6 +10,12 @@
 #include <stdio.h>
 #include <time.h>
 
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <pthread.h>
+#endif
+
 #define MAX_FIND_NODES        1024
 #define MAX_FIND_ROOTS        256
 #define FIND_ROOT_ARENA_BYTES (128 * 1024)
