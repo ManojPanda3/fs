@@ -27,6 +27,35 @@ int out_flush(struct out_buf* out)
   return 0;
 }
 
+static int write_all(const char* data, size_t len)
+{
+  size_t pos= 0;
+  while(pos < len) {
+    ssize_t n= write(STDOUT_FILENO, data + pos, len - pos);
+    if(n < 0) {
+      if(errno == EINTR) continue;
+      perror("write");
+      return 1;
+    }
+    pos+= (size_t)n;
+  }
+  return 0;
+}
+
+int out_data(struct out_buf* out, const char* data, size_t len)
+{
+  if(len == 0) return 0;
+  if(out->len + len > OUT_BUF_SIZE) {
+    if(out_flush(out) != 0) return 1;
+  }
+  if(len >= OUT_BUF_SIZE) {
+    return write_all(data, len);
+  }
+  memcpy(out->data + out->len, data, len);
+  out->len+= len;
+  return 0;
+}
+
 int out_line(struct out_buf* out, const char* line, size_t len,
              const char* color, const char* reset)
 {

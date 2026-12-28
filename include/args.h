@@ -11,6 +11,7 @@ enum CaseMode { CASE_SMART, CASE_SENSITIVE, CASE_INSENSITIVE };
 
 struct fs_regex;
 struct fs_regex_scratch;
+struct find_program;
 
 enum TypeFilter {
   FILTER_FILE       = 1u << 0,
@@ -41,8 +42,10 @@ struct arg_processed {
   int             max_results;
 
   bool            follow_links;
+  bool            follow_cmdline;
   bool            absolute_path;
   bool            print0;
+  bool            find_mode;
 
   char* extensions[MAX_EXTENSIONS];
   int   extension_count;
@@ -65,6 +68,8 @@ struct arg_processed {
 
   struct fs_regex*         regex;
   struct fs_regex_scratch* scratch;
+
+  struct find_program* find;
 };
 
 void print_help(void);

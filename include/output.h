@@ -12,6 +12,7 @@ struct out_buf {
 };
 
 int out_flush(struct out_buf* out);
+int out_data(struct out_buf* out, const char* data, size_t len);
 int out_line(struct out_buf* out, const char* line, size_t len,
              const char* color, const char* reset);
 

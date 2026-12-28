@@ -917,10 +917,9 @@ static bool regex_matches_raw(const struct fs_regex* re, const char* text,
   return false;
 }
 
-struct fs_regex_scratch* regex_scratch_create(const struct fs_regex* re)
+static struct fs_regex_scratch* regex_scratch_create_capacity(int capacity)
 {
-  if(re == NULL) return NULL;
-  int capacity= re->count > 0 ? re->count : REGEX_MAX_STATES;
+  if(capacity < 1) capacity= REGEX_MAX_STATES;
   if(capacity > REGEX_MAX_STATES) capacity= REGEX_MAX_STATES;
 
   struct fs_regex_scratch* scratch= calloc(1, sizeof(*scratch));
@@ -941,6 +940,18 @@ struct fs_regex_scratch* regex_scratch_create(const struct fs_regex* re)
   scratch->visited  = (uint32_t*)(scratch->stack + capacity);
   scratch->capacity = capacity;
   return scratch;
+}
+
+struct fs_regex_scratch* regex_scratch_create(const struct fs_regex* re)
+{
+  if(re == NULL) return NULL;
+  int capacity= re->count > 0 ? re->count : REGEX_MAX_STATES;
+  return regex_scratch_create_capacity(capacity);
+}
+
+struct fs_regex_scratch* regex_scratch_create_full(void)
+{
+  return regex_scratch_create_capacity(REGEX_MAX_STATES);
 }
 
 void regex_scratch_destroy(struct fs_regex_scratch* scratch)
@@ -1094,6 +1105,115 @@ static void free_compiled_regex(struct fs_regex* re)
   free(re);
 }
 
+static struct fs_regex* compile_regex_impl(const char* pattern,
+                                            bool case_insensitive,
+                                            bool full_match,
+                                            const char** error_out)
+{
+  struct regex_parser* ps= calloc(1, sizeof(*ps));
+  struct fs_regex*     re= calloc(1, sizeof(*re));
+  if(ps == NULL || re == NULL) {
+    free(ps);
+    free(re);
+    *error_out= "out of memory";
+    return NULL;
+  }
+
+  ps->p                = pattern;
+  ps->case_insensitive = case_insensitive;
+  int root= parse_alt(ps);
+  if(ps->error == NULL && *ps->p != '\0') {
+    rp_error(ps, "unmatched closing parenthesis");
+  }
+  if(ps->error != NULL || root < 0) {
+    *error_out= ps->error != NULL ? ps->error : "parse error";
+    free(ps);
+    free(re);
+    return NULL;
+  }
+
+  re->case_insensitive= case_insensitive;
+  int match_idx= emit_inst(re, RX_MATCH, &ps->error);
+  if(match_idx < 0) {
+    *error_out= ps->error != NULL ? ps->error : "pattern too complex";
+    free(ps);
+    free(re);
+    return NULL;
+  }
+
+  int pattern_start= -1;
+  if(full_match) {
+    // Match the complete path: anchor the end before accepting.
+    int end_anchor= emit_inst(re, RX_EOL, &ps->error);
+    if(end_anchor < 0) {
+      *error_out= ps->error != NULL ? ps->error : "pattern too complex";
+      free(ps);
+      free(re);
+      return NULL;
+    }
+    re->inst[end_anchor].x= match_idx;
+    pattern_start= compile_node(ps, re, root, end_anchor);
+  } else {
+    pattern_start= compile_node(ps, re, root, match_idx);
+  }
+  if(pattern_start < 0 || ps->error != NULL) {
+    *error_out= ps->error != NULL ? ps->error : "pattern too complex";
+    free(ps);
+    free(re);
+    return NULL;
+  }
+
+  if(full_match || ast_anchored_start(ps, root)) {
+    re->start= pattern_start;
+  } else {
+    // Prefix loop: try the pattern at every byte offset.
+    int any_loop= emit_inst(re, RX_ANY, &ps->error);
+    int split   = emit_inst(re, RX_SPLIT, &ps->error);
+    if(any_loop < 0 || split < 0) {
+      *error_out= ps->error != NULL ? ps->error : "pattern too complex";
+      free(ps);
+      free(re);
+      return NULL;
+    }
+    re->inst[any_loop].x= split;
+    re->inst[split].x   = any_loop;
+    re->inst[split].y   = pattern_start;
+    re->start           = split;
+  }
+  free(ps);
+  return re;
+}
+
+struct fs_regex* fs_regex_compile(const char* pattern, bool case_insensitive,
+                                  bool full_match, const char** error_out)
+{
+  if(pattern == NULL) {
+    if(error_out != NULL) *error_out= "null pattern";
+    return NULL;
+  }
+  if(strlen(pattern) > 1024) {
+    if(error_out != NULL) *error_out= "pattern exceeds 1024 characters";
+    return NULL;
+  }
+  const char* error= NULL;
+  struct fs_regex* re=
+      compile_regex_impl(pattern, case_insensitive, full_match, &error);
+  if(error_out != NULL) *error_out= error;
+  return re;
+}
+
+bool fs_regex_matches(const struct fs_regex* re, const char* text,
+                      struct fs_regex_scratch* scratch)
+{
+  if(text == NULL) return false;
+  return regex_matches_raw(re, text, strlen(text), scratch);
+}
+
+void fs_regex_free(struct fs_regex* re)
+{
+  free_compiled_regex(re);
+}
+
 int compile_regex(struct arg_processed* argout)
 {
   if(argout->case_mode == CASE_SENSITIVE) {
@@ -1116,67 +1236,15 @@ int compile_regex(struct arg_processed* argout)
   }
 
   argout->use_fuzzy= false;
-
-  struct regex_parser* ps= calloc(1, sizeof(*ps));
-  struct fs_regex*     re= calloc(1, sizeof(*re));
-  if(ps == NULL || re == NULL) {
-    free(ps);
-    free(re);
-    fprintf(stderr, "Invalid regex: out of memory\n");
-    return 1;
-  }
-
-  ps->p                = argout->search_regex;
-  ps->case_insensitive = argout->case_insensitive;
-  int root= parse_alt(ps);
-  if(ps->error == NULL && *ps->p != '\0') {
-    rp_error(ps, "unmatched closing parenthesis");
-  }
-  if(ps->error != NULL || root < 0) {
+  const char* error= NULL;
+  struct fs_regex* re= compile_regex_impl(argout->search_regex,
+                                          argout->case_insensitive, false,
+                                          &error);
+  if(re == NULL) {
     fprintf(stderr, "Invalid regex: %s\n",
-            ps->error != NULL ? ps->error : "parse error");
-    free(ps);
-    free(re);
+            error != NULL ? error : "parse error");
     return 1;
   }
-
-  re->case_insensitive= argout->case_insensitive;
-  int match_idx= emit_inst(re, RX_MATCH, &ps->error);
-  if(match_idx < 0) {
-    fprintf(stderr, "Invalid regex: %s\n", ps->error);
-    free(ps);
-    free(re);
-    return 1;
-  }
-  int pattern_start= compile_node(ps, re, root, match_idx);
-  if(pattern_start < 0 || ps->error != NULL) {
-    fprintf(stderr, "Invalid regex: %s\n",
-            ps->error != NULL ? ps->error : "pattern too complex");
-    free(ps);
-    free(re);
-    return 1;
-  }
-
-  if(ast_anchored_start(ps, root)) {
-    // Anchored at the start of the text: no scan-anywhere prefix loop.
-    re->start= pattern_start;
-  } else {
-    // Prefix loop: try the pattern at every byte offset.
-    int any_loop= emit_inst(re, RX_ANY, &ps->error);
-    int split   = emit_inst(re, RX_SPLIT, &ps->error);
-    if(any_loop < 0 || split < 0) {
-      fprintf(stderr, "Invalid regex: %s\n", ps->error);
-      free(ps);
-      free(re);
-      return 1;
-    }
-    re->inst[any_loop].x= split;
-    re->inst[split].x   = any_loop;
-    re->inst[split].y   = pattern_start;
-    re->start           = split;
-  }
-  free(ps);
-
   argout->regex= re;
   return 0;
 }
