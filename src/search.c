@@ -582,6 +582,7 @@ static void queue_spawn_if_needed(struct search_shared* shared)
 static int overflow_push(struct work_queue* queue, const char* path, int depth)
 {
   size_t len= strlen(path);
+  if(len > SIZE_MAX - sizeof(struct dir_overflow_node) - 1) return 1;
   struct dir_overflow_node* node=
       (struct dir_overflow_node*)malloc(sizeof(*node) + len + 1);
   if(!node) return 1;
@@ -627,7 +628,11 @@ static int queue_spawn_task_thread(struct search_shared* shared,
                                    const char* path, int depth)
 {
   struct work_queue* queue= &shared->queue;
-  size_t            len  = strlen(path);
+  if(queue->num_workers >= MAX_THREADS_LIMIT) return 1;
+  size_t len= strlen(path);
+  if(len >= PATH_MAX || len > SIZE_MAX - sizeof(struct worker_start) - 1) {
+    return 1;
+  }
   struct worker_start* start=
       (struct worker_start*)malloc(sizeof(*start) + len + 1);
   if(start == NULL) return 1;
