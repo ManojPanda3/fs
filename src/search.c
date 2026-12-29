@@ -148,8 +148,21 @@ struct ignore_store {
 
 static struct ignore_store g_ignores;
 
+#ifndef FS_OVERFLOW_HEAP_THRESHOLD
+#define FS_OVERFLOW_HEAP_THRESHOLD 64
+#endif
+
+struct dir_overflow_node {
+  struct dir_overflow_node* next;
+  int                       depth;
+  size_t                    len;
+  char                      path[];
+};
+
 struct work_queue {
-  struct dir_stack stack;
+  struct dir_stack          stack;
+  struct dir_overflow_node* overflow;
+  size_t                    overflow_count;
   int              max_threads;
   int              total_threads;
   int              busy;
@@ -191,7 +204,7 @@ struct search_shared {
 };
 
 static void queue_push_task(struct search_shared* shared, const char* path,
-                            int depth);
+                            int depth, int remaining_siblings);
 static void worker_run(struct search_shared* shared);
 static void worker_run_with_task(struct search_shared* shared,
                                  const char* initial_path, int initial_depth);
@@ -547,7 +560,7 @@ static void queue_spawn_if_needed(struct search_shared* shared)
 {
   struct work_queue* queue= &shared->queue;
   while(queue->total_threads < queue->max_threads) {
-    int pending= (int)queue->stack.depth;
+    int pending= (int)(queue->stack.depth + queue->overflow_count);
     int idle   = queue->total_threads - queue->busy;
     if(pending <= idle) break;
     if(queue->num_workers >= MAX_THREADS_LIMIT - 1) break;
@@ -564,6 +577,50 @@ static void queue_spawn_if_needed(struct search_shared* shared)
 #endif
     queue->total_threads++;
   }
+}
+
+static int overflow_push(struct work_queue* queue, const char* path, int depth)
+{
+  size_t len= strlen(path);
+  struct dir_overflow_node* node=
+      (struct dir_overflow_node*)malloc(sizeof(*node) + len + 1);
+  if(!node) return 1;
+  node->next = queue->overflow;
+  node->depth= depth;
+  node->len  = len;
+  memcpy(node->path, path, len + 1);
+  queue->overflow= node;
+  queue->overflow_count++;
+  return 0;
+}
+
+static int overflow_pop(struct work_queue* queue, char* out, size_t out_size,
+                        int* depth)
+{
+  struct dir_overflow_node* node= queue->overflow;
+  if(!node) return 1;
+  queue->overflow= node->next;
+  queue->overflow_count--;
+  if(node->len + 1 > out_size) {
+    free(node);
+    return 1;
+  }
+  memcpy(out, node->path, node->len + 1);
+  *depth= node->depth;
+  free(node);
+  return 0;
+}
+
+static void overflow_free_all(struct work_queue* queue)
+{
+  struct dir_overflow_node* node= queue->overflow;
+  while(node) {
+    struct dir_overflow_node* next= node->next;
+    free(node);
+    node= next;
+  }
+  queue->overflow      = NULL;
+  queue->overflow_count= 0;
 }
 
 static int queue_spawn_task_thread(struct search_shared* shared,
@@ -603,13 +660,22 @@ static int queue_spawn_task_thread(struct search_shared* shared,
 }
 
 static void queue_push_task(struct search_shared* shared, const char* path,
-                            int depth)
+                            int depth, int remaining_siblings)
 {
   if(search_should_abort(shared)) return;
   struct work_queue* queue= &shared->queue;
   queue_lock(queue);
-  if(stack_push(&queue->stack, path, depth) == 0 ||
-     queue_spawn_task_thread(shared, path, depth) == 0) {
+  int pushed= stack_push(&queue->stack, path, depth) == 0;
+  if(!pushed) {
+    if(remaining_siblings < FS_OVERFLOW_HEAP_THRESHOLD) {
+      pushed= overflow_push(queue, path, depth) == 0 ||
+              queue_spawn_task_thread(shared, path, depth) == 0;
+    } else {
+      pushed= queue_spawn_task_thread(shared, path, depth) == 0 ||
+              overflow_push(queue, path, depth) == 0;
+    }
+  }
+  if(pushed) {
     queue_spawn_if_needed(shared);
     queue_signal(queue);
   }
@@ -1346,7 +1412,8 @@ static int process_entry(const struct arg_processed* argout, const char* name,
                          const struct entry_info* info,
                          const char* dir_path, size_t dir_len, int dir_depth,
                          const int* ignore_groups, int ignore_group_count,
-                         struct search_shared* shared, struct out_buf* out)
+                         struct search_shared* shared, struct out_buf* out,
+                         int remaining_siblings)
 {
   if(strcmp(name, ".") == 0 || strcmp(name, "..") == 0) return 0;
   if(search_should_abort(shared)) return 0;
@@ -1403,8 +1470,7 @@ static int process_entry(const struct arg_processed* argout, const char* name,
     size_t child_len;
     if(join_path(dir_path, dir_len, name, child, sizeof(child), &child_len) ==
        0) {
-      // Spawn a worker thread if the fixed stack is full.
-      queue_push_task(shared, child, entry_depth);
+      queue_push_task(shared, child, entry_depth, remaining_siblings);
     }
   }
   return 0;
@@ -1501,16 +1567,26 @@ static int process_dir_linux(const struct arg_processed* argout, int fd,
     }
     if(nread == 0) break;
 
+    long remaining= 0;
+    for(long scan= 0; scan < nread;) {
+      struct linux_dirent64* d= (struct linux_dirent64*)(raw_buf + scan);
+      if(d->d_reclen == 0) break;
+      remaining++;
+      scan+= d->d_reclen;
+    }
+
     long buf_pos= 0;
     while(buf_pos < nread) {
       if(search_should_abort(shared)) break;
       struct linux_dirent64* d= (struct linux_dirent64*)(raw_buf + buf_pos);
       if(d->d_reclen == 0) break;
+      remaining--;
 
       struct entry_info info;
       fill_info_linux(argout, fd, d, shared->use_color, &info);
       if(process_entry(argout, d->d_name, &info, dir_path, dir_len, dir_depth,
-                       ignore_groups, ignore_group_count, shared, out) != 0) {
+                       ignore_groups, ignore_group_count, shared, out,
+                       (int)remaining) != 0) {
         return 1;
       }
       buf_pos+= d->d_reclen;
@@ -1588,7 +1664,7 @@ static int process_dir_win(const struct arg_processed* argout,
 
     if(process_entry(argout, data.cFileName, &info, dir_path, dir_len,
                      dir_depth, ignore_groups, ignore_group_count, shared,
-                     out) != 0) {
+                     out, 0) != 0) {
       FindClose(handle);
       return 1;
     }
@@ -1688,7 +1764,7 @@ static int process_dir_apple(const struct arg_processed* argout, DIR* dir,
     struct entry_info info;
     fill_info_apple(argout, fd, d, shared->use_color, &info);
     if(process_entry(argout, d->d_name, &info, dir_path, dir_len, dir_depth,
-                     ignore_groups, ignore_group_count, shared, out) != 0) {
+                     ignore_groups, ignore_group_count, shared, out, 0) != 0) {
       return 1;
     }
   }
@@ -1715,7 +1791,8 @@ static void worker_run_with_task(struct search_shared* shared,
         struct work_queue* queue= &shared->queue;
         queue_lock(queue);
         queue->busy--;
-        if(queue->stack.depth == 0 && queue->busy == 0) {
+        if(queue->stack.depth == 0 && queue->overflow_count == 0 &&
+           queue->busy == 0) {
           queue->stop= true;
           queue_signal(queue);
         }
@@ -1737,19 +1814,23 @@ static void worker_run_with_task(struct search_shared* shared,
     } else {
       queue_lock(queue);
 #ifdef _WIN32
-      while(queue->stack.depth == 0 && !queue->stop) {
+      while(queue->stack.depth == 0 && queue->overflow_count == 0 &&
+            !queue->stop) {
         SleepConditionVariableCS(&queue->cond, &queue->mutex, INFINITE);
       }
 #else
-      while(queue->stack.depth == 0 && !queue->stop) {
+      while(queue->stack.depth == 0 && queue->overflow_count == 0 &&
+            !queue->stop) {
         pthread_cond_wait(&queue->cond, &queue->mutex);
       }
 #endif
-      if(queue->stop || queue->stack.depth == 0) {
+      if(queue->stop ||
+         (queue->stack.depth == 0 && queue->overflow_count == 0)) {
         queue_unlock(queue);
         break;
       }
-      if(stack_pop(&queue->stack, current, sizeof(current), &depth) != 0) {
+      if(stack_pop(&queue->stack, current, sizeof(current), &depth) != 0 &&
+         overflow_pop(queue, current, sizeof(current), &depth) != 0) {
         queue_unlock(queue);
         break;
       }
@@ -1814,7 +1895,8 @@ static void worker_run_with_task(struct search_shared* shared,
     queue_lock(queue);
     queue->busy--;
     if(rc != 0) queue->failed= true;
-    if(queue->stack.depth == 0 && queue->busy == 0) {
+    if(queue->stack.depth == 0 && queue->overflow_count == 0 &&
+       queue->busy == 0) {
       queue->stop= true;
       queue_signal(queue);
     }
@@ -1923,6 +2005,7 @@ static int read_batch(const struct arg_processed* argout)
   for(int i= 0; i < shared.queue.num_workers; ++i) {
     CloseHandle(shared.queue.workers[i]);
   }
+  overflow_free_all(&shared.queue);
   free(shared.queue.workers);
   DeleteCriticalSection(&shared.ignore_mutex);
   DeleteCriticalSection(&shared.queue.mutex);
@@ -1930,6 +2013,7 @@ static int read_batch(const struct arg_processed* argout)
   for(int i= 0; i < shared.queue.num_workers; ++i) {
     pthread_join(shared.queue.workers[i], NULL);
   }
+  overflow_free_all(&shared.queue);
   free(shared.queue.workers);
   pthread_mutex_destroy(&shared.ignore_mutex);
   pthread_cond_destroy(&shared.queue.cond);
