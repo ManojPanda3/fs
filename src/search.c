@@ -158,13 +158,15 @@ struct work_queue {
 #ifdef _WIN32
   CRITICAL_SECTION   mutex;
   CONDITION_VARIABLE cond;
-  HANDLE             workers[MAX_THREADS_LIMIT];
+  HANDLE*            workers;
   int                num_workers;
+  int                workers_cap;
 #else
   pthread_mutex_t mutex;
   pthread_cond_t  cond;
-  pthread_t       workers[MAX_THREADS_LIMIT];
+  pthread_t*      workers;
   int             num_workers;
+  int             workers_cap;
 #endif
 };
 
@@ -191,6 +193,8 @@ struct search_shared {
 static void queue_push_task(struct search_shared* shared, const char* path,
                             int depth);
 static void worker_run(struct search_shared* shared);
+static void worker_run_with_task(struct search_shared* shared,
+                                 const char* initial_path, int initial_depth);
 static bool search_should_abort(const struct search_shared* shared);
 
 #ifdef __linux__
@@ -478,10 +482,28 @@ static void queue_signal(struct work_queue* queue)
 #endif
 }
 
+struct worker_start {
+  struct search_shared* shared;
+  int                   depth;
+  char                  path[];
+};
+
 #ifdef _WIN32
 static DWORD WINAPI worker_thread(LPVOID arg)
 {
   worker_run((struct search_shared*)arg);
+  return 0;
+}
+
+static DWORD WINAPI worker_start_thread(LPVOID arg)
+{
+  struct worker_start* start= (struct worker_start*)arg;
+  struct search_shared* shared= start->shared;
+  int depth= start->depth;
+  char path[PATH_MAX];
+  snprintf(path, sizeof(path), "%s", start->path);
+  free(start);
+  worker_run_with_task(shared, path, depth);
   return 0;
 }
 #else
@@ -490,7 +512,36 @@ static void* worker_thread(void* arg)
   worker_run((struct search_shared*)arg);
   return NULL;
 }
+
+static void* worker_start_thread(void* arg)
+{
+  struct worker_start* start= (struct worker_start*)arg;
+  struct search_shared* shared= start->shared;
+  int depth= start->depth;
+  char path[PATH_MAX];
+  snprintf(path, sizeof(path), "%s", start->path);
+  free(start);
+  worker_run_with_task(shared, path, depth);
+  return NULL;
+}
 #endif
+
+static int queue_reserve_worker_slot(struct work_queue* queue)
+{
+  if(queue->num_workers < queue->workers_cap) return 0;
+  int new_cap= queue->workers_cap > 0 ? queue->workers_cap * 2 : 8;
+#ifdef _WIN32
+  HANDLE* grown= (HANDLE*)realloc(queue->workers,
+                                  (size_t)new_cap * sizeof(*grown));
+#else
+  pthread_t* grown= (pthread_t*)realloc(queue->workers,
+                                        (size_t)new_cap * sizeof(*grown));
+#endif
+  if(grown == NULL) return 1;
+  queue->workers    = grown;
+  queue->workers_cap= new_cap;
+  return 0;
+}
 
 static void queue_spawn_if_needed(struct search_shared* shared)
 {
@@ -500,6 +551,7 @@ static void queue_spawn_if_needed(struct search_shared* shared)
     int idle   = queue->total_threads - queue->busy;
     if(pending <= idle) break;
     if(queue->num_workers >= MAX_THREADS_LIMIT - 1) break;
+    if(queue_reserve_worker_slot(queue) != 0) break;
 
 #ifdef _WIN32
     HANDLE handle= CreateThread(NULL, 0, worker_thread, shared, 0, NULL);
@@ -514,13 +566,50 @@ static void queue_spawn_if_needed(struct search_shared* shared)
   }
 }
 
+static int queue_spawn_task_thread(struct search_shared* shared,
+                                   const char* path, int depth)
+{
+  struct work_queue* queue= &shared->queue;
+  size_t            len  = strlen(path);
+  struct worker_start* start=
+      (struct worker_start*)malloc(sizeof(*start) + len + 1);
+  if(start == NULL) return 1;
+  start->shared= shared;
+  start->depth = depth;
+  memcpy(start->path, path, len + 1);
+  if(queue_reserve_worker_slot(queue) != 0) {
+    free(start);
+    return 1;
+  }
+#ifdef _WIN32
+  HANDLE handle=
+      CreateThread(NULL, 0, worker_start_thread, start, 0, NULL);
+  if(handle == NULL) {
+    free(start);
+    return 1;
+  }
+  queue->workers[queue->num_workers++]= handle;
+#else
+  pthread_t tid;
+  if(pthread_create(&tid, NULL, worker_start_thread, start) != 0) {
+    free(start);
+    return 1;
+  }
+  queue->workers[queue->num_workers++]= tid;
+#endif
+  queue->total_threads++;
+  queue->busy++;
+  return 0;
+}
+
 static void queue_push_task(struct search_shared* shared, const char* path,
                             int depth)
 {
   if(search_should_abort(shared)) return;
   struct work_queue* queue= &shared->queue;
   queue_lock(queue);
-  if(stack_push(&queue->stack, path, depth) == 0) {
+  if(stack_push(&queue->stack, path, depth) == 0 ||
+     queue_spawn_task_thread(shared, path, depth) == 0) {
     queue_spawn_if_needed(shared);
     queue_signal(queue);
   }
@@ -1314,7 +1403,7 @@ static int process_entry(const struct arg_processed* argout, const char* name,
     size_t child_len;
     if(join_path(dir_path, dir_len, name, child, sizeof(child), &child_len) ==
        0) {
-      // Silently skip if the fixed stack is full; keep draining existing entries.
+      // Spawn a worker thread if the fixed stack is full.
       queue_push_task(shared, child, entry_depth);
     }
   }
@@ -1608,10 +1697,12 @@ static int process_dir_apple(const struct arg_processed* argout, DIR* dir,
 
 #endif
 
-static void worker_run(struct search_shared* shared)
+static void worker_run_with_task(struct search_shared* shared,
+                                 const char* initial_path, int initial_depth)
 {
   struct out_buf       out= {0};
   struct arg_processed local_args= *shared->argout;
+  bool                 has_initial= initial_path != NULL;
   out.terminator= local_args.print0 ? '\0' : '\n';
   local_args.scratch= NULL;
 
@@ -1620,6 +1711,16 @@ static void worker_run(struct search_shared* shared)
     local_args.scratch= regex_scratch_create(local_args.regex);
     if(local_args.scratch == NULL) {
       queue_mark_failed(shared);
+      if(has_initial) {
+        struct work_queue* queue= &shared->queue;
+        queue_lock(queue);
+        queue->busy--;
+        if(queue->stack.depth == 0 && queue->busy == 0) {
+          queue->stop= true;
+          queue_signal(queue);
+        }
+        queue_unlock(queue);
+      }
       return;
     }
   }
@@ -1629,26 +1730,32 @@ static void worker_run(struct search_shared* shared)
     int                depth;
     struct work_queue* queue= &shared->queue;
 
-    queue_lock(queue);
+    if(has_initial) {
+      snprintf(current, sizeof(current), "%s", initial_path);
+      depth      = initial_depth;
+      has_initial= false;
+    } else {
+      queue_lock(queue);
 #ifdef _WIN32
-    while(queue->stack.depth == 0 && !queue->stop) {
-      SleepConditionVariableCS(&queue->cond, &queue->mutex, INFINITE);
-    }
+      while(queue->stack.depth == 0 && !queue->stop) {
+        SleepConditionVariableCS(&queue->cond, &queue->mutex, INFINITE);
+      }
 #else
-    while(queue->stack.depth == 0 && !queue->stop) {
-      pthread_cond_wait(&queue->cond, &queue->mutex);
-    }
+      while(queue->stack.depth == 0 && !queue->stop) {
+        pthread_cond_wait(&queue->cond, &queue->mutex);
+      }
 #endif
-    if(queue->stop || queue->stack.depth == 0) {
+      if(queue->stop || queue->stack.depth == 0) {
+        queue_unlock(queue);
+        break;
+      }
+      if(stack_pop(&queue->stack, current, sizeof(current), &depth) != 0) {
+        queue_unlock(queue);
+        break;
+      }
+      queue->busy++;
       queue_unlock(queue);
-      break;
     }
-    if(stack_pop(&queue->stack, current, sizeof(current), &depth) != 0) {
-      queue_unlock(queue);
-      break;
-    }
-    queue->busy++;
-    queue_unlock(queue);
 
     int rc= 1;
 #if defined(__linux__)
@@ -1716,6 +1823,11 @@ static void worker_run(struct search_shared* shared)
 
   if(out_flush(&out) != 0) queue_mark_failed(shared);
   if(local_args.scratch) regex_scratch_destroy(local_args.scratch);
+}
+
+static void worker_run(struct search_shared* shared)
+{
+  worker_run_with_task(shared, NULL, 0);
 }
 
 static void load_global_ignores(struct search_shared* shared)
@@ -1802,19 +1914,23 @@ static int read_batch(const struct arg_processed* argout)
   worker_run(&shared);
 
 #ifdef _WIN32
-  if(shared.queue.num_workers > 0) {
-    WaitForMultipleObjects((DWORD)shared.queue.num_workers,
-                           shared.queue.workers, TRUE, INFINITE);
-    for(int i= 0; i < shared.queue.num_workers; ++i) {
-      CloseHandle(shared.queue.workers[i]);
-    }
+  for(int i= 0; i < shared.queue.num_workers; i+= MAXIMUM_WAIT_OBJECTS) {
+    int count= shared.queue.num_workers - i;
+    if(count > MAXIMUM_WAIT_OBJECTS) count= MAXIMUM_WAIT_OBJECTS;
+    WaitForMultipleObjects((DWORD)count, shared.queue.workers + i, TRUE,
+                           INFINITE);
   }
+  for(int i= 0; i < shared.queue.num_workers; ++i) {
+    CloseHandle(shared.queue.workers[i]);
+  }
+  free(shared.queue.workers);
   DeleteCriticalSection(&shared.ignore_mutex);
   DeleteCriticalSection(&shared.queue.mutex);
 #else
   for(int i= 0; i < shared.queue.num_workers; ++i) {
     pthread_join(shared.queue.workers[i], NULL);
   }
+  free(shared.queue.workers);
   pthread_mutex_destroy(&shared.ignore_mutex);
   pthread_cond_destroy(&shared.queue.cond);
   pthread_mutex_destroy(&shared.queue.mutex);
