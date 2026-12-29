@@ -899,11 +899,10 @@ static void load_ignore_file(struct search_shared* shared, const char* path,
   fclose(f);
 }
 
-static void load_dir_ignores(struct search_shared* shared, const char* dir_path,
-                             bool in_git_repo)
+static void load_dir_ignores(struct search_shared* shared, const char* dir_path)
 {
   const struct arg_processed* argout= shared->argout;
-  if(argout->no_ignore || !in_git_repo) return;
+  if(argout->no_ignore || !argout->read_ignore_files) return;
 
   size_t      dir_len= strlen(dir_path);
   static const char* const names[]= {".gitignore", ".ignore", ".fdignore"};
@@ -918,18 +917,11 @@ static void load_dir_ignores(struct search_shared* shared, const char* dir_path,
 }
 
 #ifndef _WIN32
-static bool dir_has_git_fd(int dir_fd)
-{
-  struct stat st;
-  return fstatat(dir_fd, ".git", &st, AT_SYMLINK_NOFOLLOW) == 0 &&
-         S_ISDIR(st.st_mode);
-}
-
 static void load_dir_ignores_fd(struct search_shared* shared, int dir_fd,
-                                const char* dir_path, bool in_git_repo)
+                                const char* dir_path)
 {
   const struct arg_processed* argout= shared->argout;
-  if(argout->no_ignore || !in_git_repo) return;
+  if(argout->no_ignore || !argout->read_ignore_files) return;
 
   static const char* const names[]= {".gitignore", ".ignore", ".fdignore"};
   for(size_t i= 0; i < sizeof(names) / sizeof(names[0]); ++i) {
@@ -1890,10 +1882,8 @@ static int process_dir_linux(const struct arg_processed* argout, int fd,
 {
   char   raw_buf[RAW_BUF_SIZE];
   size_t dir_len= strlen(dir_path);
-  bool   in_git_repo= meta->in_git_repo || dir_has_git_fd(fd);
   struct queue_task_meta dir_meta= *meta;
-  dir_meta.in_git_repo= in_git_repo;
-  load_dir_ignores_fd(shared, fd, dir_path, in_git_repo);
+  load_dir_ignores_fd(shared, fd, dir_path);
   int ignore_groups[MAX_IGNORE_GROUPS];
   int ignore_group_count= 0;
   collect_ignore_groups(dir_path, ignore_groups, MAX_IGNORE_GROUPS,
@@ -1948,20 +1938,6 @@ static long long win_filetime_to_unix(const FILETIME* ft)
   return (long long)((value.QuadPart - epoch_diff) / 10000000ULL);
 }
 
-static bool win_dir_has_git(const char* dir_path)
-{
-  char   path[PATH_MAX];
-  size_t path_len;
-  if(join_path(dir_path, strlen(dir_path), ".git", path, sizeof(path),
-               &path_len) != 0) {
-    return false;
-  }
-  DWORD attrs= GetFileAttributesA(path);
-  return attrs != INVALID_FILE_ATTRIBUTES &&
-         (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
-         (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0;
-}
-
 static int process_dir_win(const struct arg_processed* argout,
                            const char* dir_path, int dir_depth,
                            struct search_shared* shared, struct out_buf* out,
@@ -1970,10 +1946,8 @@ static int process_dir_win(const struct arg_processed* argout,
   char   pattern[PATH_MAX];
   size_t dir_len= strlen(dir_path);
   size_t pattern_len;
-  bool   in_git_repo= meta->in_git_repo || win_dir_has_git(dir_path);
   struct queue_task_meta dir_meta= *meta;
-  dir_meta.in_git_repo= in_git_repo;
-  load_dir_ignores(shared, dir_path, in_git_repo);
+  load_dir_ignores(shared, dir_path);
   int ignore_groups[MAX_IGNORE_GROUPS];
   int ignore_group_count= 0;
   collect_ignore_groups(dir_path, ignore_groups, MAX_IGNORE_GROUPS,
@@ -2097,10 +2071,8 @@ static int process_dir_apple(const struct arg_processed* argout, DIR* dir,
                              const struct queue_task_meta* meta)
 {
   size_t dir_len= strlen(dir_path);
-  bool   in_git_repo= meta->in_git_repo || dir_has_git_fd(fd);
   struct queue_task_meta dir_meta= *meta;
-  dir_meta.in_git_repo= in_git_repo;
-  load_dir_ignores_fd(shared, fd, dir_path, in_git_repo);
+  load_dir_ignores_fd(shared, fd, dir_path);
   int ignore_groups[MAX_IGNORE_GROUPS];
   int ignore_group_count= 0;
   collect_ignore_groups(dir_path, ignore_groups, MAX_IGNORE_GROUPS,
@@ -2273,11 +2245,13 @@ static void worker_run(struct search_shared* shared)
 
 static void load_global_ignores(struct search_shared* shared)
 {
-  if(shared->argout->no_ignore) return;
+  const struct arg_processed* argout= shared->argout;
+  if(argout->no_ignore) return;
 
-  for(int i= 0; i < shared->argout->ignore_file_count; ++i) {
-    load_ignore_file(shared, shared->argout->ignore_files[i], "");
+  for(int i= 0; i < argout->ignore_file_count; ++i) {
+    load_ignore_file(shared, argout->ignore_files[i], "");
   }
+  if(!argout->read_ignore_files) return;
 
   char path[PATH_MAX];
   const char* xdg= getenv("XDG_CONFIG_HOME");

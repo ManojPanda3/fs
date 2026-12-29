@@ -77,10 +77,10 @@ nothing and has no cross-thread mutable state.
   - executable or empty type filters
   - color is enabled for regular files
   - size or time filters are active
-- Detects a `.git` directory with `fstatat(..., AT_SYMLINK_NOFOLLOW)` and
-  carries the Git-work-tree state to child tasks. Ignore files are loaded
-  relative to the open directory fd with `openat`/`fdopen` only inside a work
-  tree, avoiding unsuccessful per-directory ignore probes elsewhere.
+- Loads per-directory ignore files relative to the open directory fd with
+  `openat`/`fdopen` only when `--read-ignore-files` is enabled. By default no
+  per-directory ignore probes are issued and no Git-work-tree detection is
+  performed.
 
 ### macOS
 
@@ -155,8 +155,10 @@ Ignore support is designed for low overhead and fixed memory:
   - full recursive glob fallback
 
 The first pass adds default hidden filtering and the built-in ignored
-directory list. Ignore files are only loaded when `--no-ignore` is not set and
-the current directory is inside a detected Git work tree.
+directory list. Ignore files are only loaded when `--no-ignore` is not set.
+Per-directory `.gitignore`, `.ignore`, and `.fdignore` files (and global Git
+ignore files) additionally require `--read-ignore-files`; custom
+`--ignore-file` inputs are loaded whenever `--no-ignore` is not set.
 
 ## Symlink cycle detection
 

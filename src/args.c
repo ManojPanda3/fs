@@ -35,6 +35,7 @@ void print_help(void)
         "      --changed-before <D> Entries older than duration D\n"
         "  -H, --hidden            Include hidden files and directories\n"
         "  -I, --no-ignore         Do not respect ignore files or default ignores\n"
+        "      --read-ignore-files Read per-directory .gitignore/.ignore/.fdignore\n"
         "  -u, --unrestricted      Alias for --hidden --no-ignore\n"
         "      --ignore-file <PATH> Add a custom ignore file (repeatable)\n"
         "  -E, --exclude <PATTERN> Exclude matching paths/names (repeatable)\n"
@@ -58,9 +59,9 @@ void print_help(void)
         "  -h, --help              Show this help and exit\n"
         "\n"
         "Durations: 10s, 5min, 2h, 7d, 2w, 1M (month), 1y\n"
-        "Ignored by default: hidden entries, common dirs like .git, node_modules,\n"
-        "vendor, tmp, coverage, target, build, dist, venv, __pycache__, and ignore\n"
-        "files (.gitignore/.ignore/.fdignore) inside Git work trees.\n"
+        "Ignored by default: hidden entries and common dirs like .git, node_modules,\n"
+        "vendor, tmp, coverage, target, build, dist, venv, __pycache__.\n"
+        "Per-directory ignore files are only read with --read-ignore-files.\n"
         "\n"
         "Examples:\n"
         "  fs readme\n"
@@ -374,6 +375,8 @@ static int get_args_impl(struct arg_processed* argout, int argc, char** argv)
         argout->hidden= true;
       } else if(strcmp(arg, "--no-ignore") == 0 || strcmp(arg, "-I") == 0) {
         argout->no_ignore= true;
+      } else if(strcmp(arg, "--read-ignore-files") == 0) {
+        argout->read_ignore_files= true;
       } else if(strcmp(arg, "--unrestricted") == 0 || strcmp(arg, "-u") == 0) {
         argout->hidden   = true;
         argout->no_ignore= true;
@@ -640,7 +643,7 @@ static void print_completions(const char* shell)
   if(strcmp(shell, "bash") == 0) {
     fputs("_fs_complete() {\n"
           "  local cur=\"${COMP_WORDS[COMP_CWORD]}\"\n"
-          "  COMPREPLY=( $(compgen -W \"--hidden --no-ignore --unrestricted "
+          "  COMPREPLY=( $(compgen -W \"--hidden --no-ignore --read-ignore-files --unrestricted "
           "--glob --fixed-strings --full-path --type --extension --max-depth "
           "--min-depth --threads --follow --one-file-system --size "
           "--changed-within --changed-before --exclude --ignore --ignore-file "
@@ -660,6 +663,7 @@ static void print_completions(const char* shell)
   } else if(strcmp(shell, "fish") == 0) {
     fputs("complete -c fs -l hidden -s H -d 'Include hidden entries'\n"
           "complete -c fs -l no-ignore -s I -d 'Do not respect ignore files'\n"
+          "complete -c fs -l read-ignore-files -d 'Read per-directory ignore files'\n"
           "complete -c fs -l glob -s g -d 'Use glob matching'\n"
           "complete -c fs -l fixed-strings -s F -d 'Use literal matching'\n"
           "complete -c fs -l help -s h -d 'Show help'\n",

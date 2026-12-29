@@ -113,9 +113,9 @@ See [CLI reference](docs/CLI.md) for the complete current option set and
 - **Smart case** by default; override with `-s/--case-sensitive` or
   `-i/--ignore-case`.
 - **Full-path matching** with `-p/--full-path` (relative path).
-- **Ignore files** — `.gitignore`, `.ignore`, and `.fdignore` per directory
-  inside Git work trees, global Git ignore files, and custom `--ignore-file`
-  files.
+- **Ignore files** — opt-in per-directory `.gitignore`, `.ignore`, and
+  `.fdignore` files via `--read-ignore-files`, global Git ignore files, and
+  custom `--ignore-file` files.
 - **Hidden/no-ignore controls** — `-H`, `-I`, and `-u`.
 - **Sensible default ignores** — hidden files and common noise directories
   such as `.git`, `node_modules`, `build`, and `target`.
@@ -234,13 +234,12 @@ Unless `--no-ignore` (`-I`) is set, `fs` skips:
 - Built-in noise directories:
   `.git`, `node_modules`, `vendor`, `tmp`, `coverage`, `target`, `build`,
   `dist`, `venv`, `__pycache__`
-- Rules from `.gitignore`, `.ignore`, and `.fdignore` in directories inside a
-  Git work tree (a directory containing `.git` is detected while traversing)
-- Global Git ignore files and `.git/info/exclude`
 - Extra files passed with `--ignore-file <PATH>`
 
-Outside a Git work tree, `fs` skips per-directory ignore-file probing
-entirely, avoiding three failed file opens in every directory.
+Per-directory `.gitignore`, `.ignore`, and `.fdignore` files, global Git ignore
+files, and `.git/info/exclude` are only read when `--read-ignore-files` is
+given. Without that flag, `fs` does not probe for per-directory ignore files at
+all, avoiding three failed file opens in every directory.
 
 Ignore syntax supports blank lines, `#` comments, `!` negation, trailing `/`
 for directories, leading `/` anchoring, `*`, `?`, `**`, and character classes.

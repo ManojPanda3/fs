@@ -13,7 +13,6 @@ struct queue_task_meta {
   int           root_index;
   uint64_t      root_dev;
   unsigned char mode;
-  bool          in_git_repo;
 };
 
 struct dir_stack {
@@ -23,7 +22,6 @@ struct dir_stack {
   int      root_indices[DIR_STACK_MAX_DEPTH];
   uint64_t root_devs[DIR_STACK_MAX_DEPTH];
   unsigned char modes[DIR_STACK_MAX_DEPTH];
-  unsigned char in_git_repos[DIR_STACK_MAX_DEPTH];
   size_t   arena_used;
   size_t   depth;
 };

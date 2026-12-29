@@ -47,6 +47,7 @@ struct arg_processed {
   bool            is_help;
   bool            hidden;
   bool            no_ignore;
+  bool            read_ignore_files;
   bool            use_fuzzy;
   bool            use_glob;
   bool            use_literal;

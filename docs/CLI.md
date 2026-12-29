@@ -137,6 +137,7 @@ fs '.' --changed-within 2h
 |---|---|
 | `-H, --hidden` | Include hidden entries (names starting with `.`). |
 | `-I, --no-ignore` | Disable built-in ignored directories and ignore files. |
+| `--read-ignore-files` | Read per-directory `.gitignore`, `.ignore`, and `.fdignore` files, plus global Git ignore files. |
 | `-u, --unrestricted` | Alias for `--hidden --no-ignore`. |
 | `--ignore-file <PATH>` | Load an extra ignore file (repeatable, up to 32). |
 
@@ -145,16 +146,18 @@ Default ignore sources:
 1. Built-in directory names:
    `.git`, `node_modules`, `vendor`, `tmp`, `coverage`, `target`, `build`,
    `dist`, `venv`, `__pycache__`
-2. `.gitignore`, `.ignore`, and `.fdignore` in traversed directories inside a
-   Git work tree. `fs` checks for a `.git` directory in the starting directory
-   and its descendants and inherits that state while descending. Outside a Git
-   work tree, per-directory ignore files are not probed.
-3. Global Git ignore:
-   - `$XDG_CONFIG_HOME/git/ignore`
-   - otherwise `$HOME/.config/git/ignore`
-   - `$HOME/.gitignore_global`
-   - `.git/info/exclude` under the current working directory
-4. Files from `--ignore-file`
+2. Files from `--ignore-file` (always loaded unless `--no-ignore` is set)
+3. With `--read-ignore-files` only:
+   - `.gitignore`, `.ignore`, and `.fdignore` in every traversed directory
+   - Global Git ignore files:
+     - `$XDG_CONFIG_HOME/git/ignore`
+     - otherwise `$HOME/.config/git/ignore`
+     - `$HOME/.gitignore_global`
+     - `.git/info/exclude` under the current working directory
+
+Without `--read-ignore-files`, `fs` does not probe for per-directory ignore
+files. `--no-ignore` disables all ignore-file loading, including custom
+`--ignore-file` inputs.
 
 Ignore files use Git-ignore-style syntax:
 
