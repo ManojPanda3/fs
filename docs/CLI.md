@@ -145,7 +145,10 @@ Default ignore sources:
 1. Built-in directory names:
    `.git`, `node_modules`, `vendor`, `tmp`, `coverage`, `target`, `build`,
    `dist`, `venv`, `__pycache__`
-2. `.gitignore`, `.ignore`, and `.fdignore` in each traversed directory
+2. `.gitignore`, `.ignore`, and `.fdignore` in traversed directories inside a
+   Git work tree. `fs` checks for a `.git` directory in the starting directory
+   and its descendants and inherits that state while descending. Outside a Git
+   work tree, per-directory ignore files are not probed.
 3. Global Git ignore:
    - `$XDG_CONFIG_HOME/git/ignore`
    - otherwise `$HOME/.config/git/ignore`

@@ -1,6 +1,7 @@
 #ifndef FS_DIR_STACK_H
 #define FS_DIR_STACK_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -8,10 +9,11 @@
 #define DIR_STACK_MAX_DEPTH 512
 
 struct queue_task_meta {
-  int          depth;
-  int          root_index;
-  uint64_t     root_dev;
+  int           depth;
+  int           root_index;
+  uint64_t      root_dev;
   unsigned char mode;
+  bool          in_git_repo;
 };
 
 struct dir_stack {
@@ -21,6 +23,7 @@ struct dir_stack {
   int      root_indices[DIR_STACK_MAX_DEPTH];
   uint64_t root_devs[DIR_STACK_MAX_DEPTH];
   unsigned char modes[DIR_STACK_MAX_DEPTH];
+  unsigned char in_git_repos[DIR_STACK_MAX_DEPTH];
   size_t   arena_used;
   size_t   depth;
 };

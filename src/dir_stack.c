@@ -17,6 +17,7 @@ int stack_push_meta(struct dir_stack* stack, const char* path,
   stack->root_indices[idx]= meta->root_index;
   stack->root_devs[idx]= meta->root_dev;
   stack->modes[idx]     = meta->mode;
+  stack->in_git_repos[idx]= meta->in_git_repo;
   memcpy(stack->arena + stack->arena_used, path, len + 1);
   stack->arena_used+= len + 1;
   stack->depth++;
@@ -45,6 +46,7 @@ int stack_pop_meta(struct dir_stack* stack, char* out, size_t out_size,
   meta->root_index = stack->root_indices[idx];
   meta->root_dev   = stack->root_devs[idx];
   meta->mode       = stack->modes[idx];
+  meta->in_git_repo= stack->in_git_repos[idx];
   stack->arena_used= off;
   return 0;
 }
