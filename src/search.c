@@ -20,6 +20,10 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#ifndef _WIN32
+#include <grp.h>
+#include <pwd.h>
+#endif
 
 #ifdef __linux__
 #include <linux/limits.h>
@@ -74,8 +78,14 @@ struct entry_info {
   bool           empty;
   bool           link_to_dir;
   bool           has_meta;
+  bool           has_stat;
   unsigned long long size;
   long long          mtime;
+  unsigned int       mode;
+  unsigned long long uid;
+  unsigned long long gid;
+  unsigned long long nlink;
+  unsigned long long blocks;
 };
 
 struct visited_entry {
@@ -148,9 +158,18 @@ struct ignore_store {
 
 static struct ignore_store g_ignores;
 
+struct dir_overflow_node {
+  struct dir_overflow_node* next;
+  struct queue_task_meta    meta;
+  size_t                    len;
+  char                      path[];
+};
+
 struct work_queue {
-  struct dir_stack stack;
-  int              max_threads;
+  struct dir_stack          stack;
+  struct dir_overflow_node* overflow;
+  size_t                    overflow_count;
+  int                       max_threads;
   int              total_threads;
   int              busy;
   bool             stop;
@@ -181,6 +200,9 @@ struct search_shared {
   char**                      batch_paths;
   size_t                      batch_count;
   size_t                      batch_cap;
+  char**                      sorted_lines;
+  size_t                      sorted_count;
+  size_t                      sorted_cap;
 #ifdef _WIN32
   CRITICAL_SECTION ignore_mutex;
 #else
@@ -189,7 +211,7 @@ struct search_shared {
 };
 
 static void queue_push_task(struct search_shared* shared, const char* path,
-                            int depth);
+                            const struct queue_task_meta* meta);
 static void worker_run(struct search_shared* shared);
 static bool search_should_abort(const struct search_shared* shared);
 
@@ -496,7 +518,7 @@ static void queue_spawn_if_needed(struct search_shared* shared)
 {
   struct work_queue* queue= &shared->queue;
   while(queue->total_threads < queue->max_threads) {
-    int pending= (int)queue->stack.depth;
+    int pending= (int)(queue->stack.depth + queue->overflow_count);
     int idle   = queue->total_threads - queue->busy;
     if(pending <= idle) break;
     if(queue->num_workers >= MAX_THREADS_LIMIT - 1) break;
@@ -514,13 +536,59 @@ static void queue_spawn_if_needed(struct search_shared* shared)
   }
 }
 
+static int overflow_push(struct work_queue* queue, const char* path,
+                         const struct queue_task_meta* meta)
+{
+  size_t len= strlen(path);
+  struct dir_overflow_node* node=
+      (struct dir_overflow_node*)malloc(sizeof(*node) + len + 1);
+  if(node == NULL) return 1;
+  node->next= queue->overflow;
+  node->meta= *meta;
+  node->len = len;
+  memcpy(node->path, path, len + 1);
+  queue->overflow= node;
+  queue->overflow_count++;
+  return 0;
+}
+
+static int overflow_pop(struct work_queue* queue, char* out, size_t out_size,
+                        struct queue_task_meta* meta)
+{
+  struct dir_overflow_node* node= queue->overflow;
+  if(node == NULL) return 1;
+  queue->overflow= node->next;
+  queue->overflow_count--;
+  if(node->len + 1 > out_size) {
+    free(node);
+    return 1;
+  }
+  memcpy(out, node->path, node->len + 1);
+  *meta= node->meta;
+  free(node);
+  return 0;
+}
+
+static void overflow_free_all(struct work_queue* queue)
+{
+  struct dir_overflow_node* node= queue->overflow;
+  while(node != NULL) {
+    struct dir_overflow_node* next= node->next;
+    free(node);
+    node= next;
+  }
+  queue->overflow      = NULL;
+  queue->overflow_count= 0;
+}
+
 static void queue_push_task(struct search_shared* shared, const char* path,
-                            int depth)
+                            const struct queue_task_meta* meta)
 {
   if(search_should_abort(shared)) return;
   struct work_queue* queue= &shared->queue;
   queue_lock(queue);
-  if(stack_push(&queue->stack, path, depth) == 0) {
+  if(stack_push_meta(&queue->stack, path, meta) == 0 ||
+     overflow_push(queue, path, meta) == 0) {
     queue_spawn_if_needed(shared);
     queue_signal(queue);
   }
@@ -834,7 +902,7 @@ static void load_ignore_file(struct search_shared* shared, const char* path,
 static void load_dir_ignores(struct search_shared* shared, const char* dir_path)
 {
   const struct arg_processed* argout= shared->argout;
-  if(argout->no_ignore) return;
+  if(argout->no_ignore || !argout->read_ignore_files) return;
 
   size_t      dir_len= strlen(dir_path);
   static const char* const names[]= {".gitignore", ".ignore", ".fdignore"};
@@ -853,7 +921,7 @@ static void load_dir_ignores_fd(struct search_shared* shared, int dir_fd,
                                 const char* dir_path)
 {
   const struct arg_processed* argout= shared->argout;
-  if(argout->no_ignore) return;
+  if(argout->no_ignore || !argout->read_ignore_files) return;
 
   static const char* const names[]= {".gitignore", ".ignore", ".fdignore"};
   for(size_t i= 0; i < sizeof(names) / sizeof(names[0]); ++i) {
@@ -961,10 +1029,52 @@ static void collect_ignore_groups(const char* dir_path, int* groups,
   *out_count= count;
 }
 
+static bool ascii_icontains(const char* text, const char* needle)
+{
+  size_t nlen= strlen(needle);
+  if(nlen == 0) return true;
+  for(const char* p= text; *p != '\0'; ++p) {
+    size_t i= 0;
+    while(i < nlen && p[i] != '\0' &&
+          tolower((unsigned char)p[i]) ==
+              tolower((unsigned char)needle[i])) {
+      i++;
+    }
+    if(i == nlen) return true;
+  }
+  return false;
+}
+
+static bool cli_excluded(const struct arg_processed* argout, const char* name,
+                         const char* relative)
+{
+  for(int i= 0; i < argout->exclude_pattern_count; ++i) {
+    const char* pattern= argout->exclude_patterns[i];
+    if(fs_glob_match(pattern, name, false) ||
+       (strchr(pattern, '/') != NULL &&
+        fs_glob_match(pattern, relative, false))) {
+      return true;
+    }
+  }
+  for(int i= 0; i < argout->ignore_contain_count; ++i) {
+    const char* needle= argout->ignore_contains[i];
+    if(ascii_icontains(name, needle) ||
+       ascii_icontains(relative, needle)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 static bool is_ignored(const struct arg_processed* argout, const char* name,
                        const char* relative, bool is_dir, const int* groups,
                        int group_count)
 {
+  if((argout->exclude_pattern_count > 0 ||
+      argout->ignore_contain_count > 0) &&
+     cli_excluded(argout, name, relative)) {
+    return true;
+  }
   if(!argout->hidden && name[0] == '.') return true;
   if(argout->no_ignore) return false;
 
@@ -1028,8 +1138,14 @@ static void info_from_stat(struct entry_info* info, const struct stat* st)
   }
 
   info->has_meta= true;
+  info->has_stat= true;
   info->size    = (unsigned long long)st->st_size;
   info->mtime   = (long long)st->st_mtime;
+  info->mode    = (unsigned int)st->st_mode;
+  info->uid     = (unsigned long long)st->st_uid;
+  info->gid     = (unsigned long long)st->st_gid;
+  info->nlink   = (unsigned long long)st->st_nlink;
+  info->blocks  = (unsigned long long)st->st_blocks;
 }
 
 static bool type_matches(const struct arg_processed* argout,
@@ -1079,7 +1195,8 @@ static int make_output_path(const struct search_shared* shared,
                             const char* relative, size_t relative_len,
                             char* out, size_t out_size, size_t* out_len)
 {
-  if(!shared->argout->absolute_path) {
+  if(!shared->argout->absolute_path ||
+     (relative_len > 0 && relative[0] == PATH_SEP)) {
     if(relative_len + 1 > out_size) return 1;
     memcpy(out, relative, relative_len);
     out[relative_len]= '\0';
@@ -1253,11 +1370,335 @@ static bool search_should_abort(const struct search_shared* shared)
   return atomic_load_explicit(&shared->abort_search, memory_order_acquire);
 }
 
+static bool collect_result_line(struct search_shared* shared, const char* line,
+                                size_t len)
+{
+  char* copy= (char*)malloc(len + 1);
+  if(copy == NULL) return false;
+  memcpy(copy, line, len);
+  copy[len]= '\0';
+
+  struct work_queue* queue= &shared->queue;
+  queue_lock(queue);
+  if(shared->sorted_count == shared->sorted_cap) {
+    size_t new_cap= shared->sorted_cap == 0 ? 64 : shared->sorted_cap * 2;
+    char** grown=
+        (char**)realloc(shared->sorted_lines, new_cap * sizeof(char*));
+    if(grown == NULL) {
+      queue_unlock(queue);
+      free(copy);
+      return false;
+    }
+    shared->sorted_lines= grown;
+    shared->sorted_cap  = new_cap;
+  }
+  shared->sorted_lines[shared->sorted_count++]= copy;
+  queue_unlock(queue);
+  return true;
+}
+
+static void free_sorted_lines(struct search_shared* shared)
+{
+  for(size_t i= 0; i < shared->sorted_count; ++i) {
+    free(shared->sorted_lines[i]);
+  }
+  free(shared->sorted_lines);
+  shared->sorted_lines= NULL;
+  shared->sorted_count= 0;
+  shared->sorted_cap  = 0;
+}
+
+static int cmp_line_ptr(const void* a, const void* b)
+{
+  const char* const* pa= (const char* const*)a;
+  const char* const* pb= (const char* const*)b;
+  return strcmp(*pa, *pb);
+}
+
+static int flush_sorted_lines(struct search_shared* shared,
+                              const struct arg_processed* argout)
+{
+  if(shared->sorted_count > 1) {
+    qsort(shared->sorted_lines, shared->sorted_count, sizeof(char*),
+          cmp_line_ptr);
+  }
+  struct out_buf out= {0};
+  out.terminator= argout->print0 ? '\0' : '\n';
+  for(size_t i= 0; i < shared->sorted_count; ++i) {
+    const char* line= shared->sorted_lines[i];
+    if(out_line(&out, line, strlen(line), NULL, NULL) != 0) {
+      free_sorted_lines(shared);
+      return 1;
+    }
+  }
+  int rc= out_flush(&out);
+  free_sorted_lines(shared);
+  return rc;
+}
+
+static int append_bytes(char* out, size_t out_size, size_t* used,
+                        const char* data, size_t len)
+{
+  if(*used + len >= out_size) return 1;
+  memcpy(out + *used, data, len);
+  *used+= len;
+  out[*used]= '\0';
+  return 0;
+}
+
+static int append_str(char* out, size_t out_size, size_t* used,
+                      const char* text)
+{
+  return append_bytes(out, out_size, used, text, strlen(text));
+}
+
+static int quote_path(const char* path, char* out, size_t out_size)
+{
+  size_t used= 0;
+  bool   safe= path[0] != '\0';
+  for(const unsigned char* p= (const unsigned char*)path; *p; ++p) {
+    if(!(isalnum(*p) || *p == '_' || *p == '-' || *p == '.' || *p == '/' ||
+         *p == '+' || *p == ',' || *p == '@' || *p == '%' || *p == ':')) {
+      safe= false;
+      break;
+    }
+  }
+  if(safe) {
+    if(append_str(out, out_size, &used, path) != 0) return 1;
+    return 0;
+  }
+  if(append_bytes(out, out_size, &used, "'", 1) != 0) return 1;
+  for(const char* p= path; *p; ++p) {
+    if(*p == '\'') {
+      if(append_str(out, out_size, &used, "'\\''") != 0) return 1;
+    } else if(append_bytes(out, out_size, &used, p, 1) != 0) {
+      return 1;
+    }
+  }
+  if(append_bytes(out, out_size, &used, "'", 1) != 0) return 1;
+  return 0;
+}
+
+static void format_mode_string(unsigned int mode, enum EntryKind kind,
+                               char out[11])
+{
+  if(mode == 0) {
+    out[0]= kind == ENTRY_DIR ? 'd'
+          : kind == ENTRY_SYMLINK ? 'l'
+          : kind == ENTRY_SOCKET ? 's'
+          : kind == ENTRY_PIPE ? 'p'
+          : kind == ENTRY_BLOCK ? 'b'
+          : kind == ENTRY_CHAR ? 'c'
+          : '-';
+  } else if(S_ISDIR(mode)) {
+    out[0]= 'd';
+  } else if(S_ISLNK(mode)) {
+    out[0]= 'l';
+  } else if(S_ISSOCK(mode)) {
+    out[0]= 's';
+  } else if(S_ISFIFO(mode)) {
+    out[0]= 'p';
+  } else if(S_ISBLK(mode)) {
+    out[0]= 'b';
+  } else if(S_ISCHR(mode)) {
+    out[0]= 'c';
+  } else {
+    out[0]= '-';
+  }
+  out[1]= (mode & S_IRUSR) ? 'r' : '-';
+  out[2]= (mode & S_IWUSR) ? 'w' : '-';
+  out[3]= (mode & S_IXUSR) ? 'x' : '-';
+  out[4]= (mode & S_IRGRP) ? 'r' : '-';
+  out[5]= (mode & S_IWGRP) ? 'w' : '-';
+  out[6]= (mode & S_IXGRP) ? 'x' : '-';
+  out[7]= (mode & S_IROTH) ? 'r' : '-';
+  out[8]= (mode & S_IWOTH) ? 'w' : '-';
+  out[9]= (mode & S_IXOTH) ? 'x' : '-';
+  if(mode & S_ISUID) out[3]= (mode & S_IXUSR) ? 's' : 'S';
+  if(mode & S_ISGID) out[6]= (mode & S_IXGRP) ? 's' : 'S';
+  if(mode & S_ISVTX) out[9]= (mode & S_IXOTH) ? 't' : 'T';
+  out[10]= '\0';
+}
+
+static void uid_to_name(unsigned long long uid, char* out, size_t out_size)
+{
+#ifndef _WIN32
+  struct passwd pwd;
+  struct passwd* result= NULL;
+  char           buf[1024];
+  if(getpwuid_r((uid_t)uid, &pwd, buf, sizeof(buf), &result) == 0 &&
+     result != NULL) {
+    snprintf(out, out_size, "%s", result->pw_name);
+    return;
+  }
+#endif
+  snprintf(out, out_size, "%llu", uid);
+}
+
+static void gid_to_name(unsigned long long gid, char* out, size_t out_size)
+{
+#ifndef _WIN32
+  struct group grp;
+  struct group* result= NULL;
+  char          buf[1024];
+  if(getgrgid_r((gid_t)gid, &grp, buf, sizeof(buf), &result) == 0 &&
+     result != NULL) {
+    snprintf(out, out_size, "%s", result->gr_name);
+    return;
+  }
+#endif
+  snprintf(out, out_size, "%llu", gid);
+}
+
+static void format_mtime(long long mtime, char* out, size_t out_size)
+{
+  time_t t= (time_t)mtime;
+#ifdef _WIN32
+  struct tm tm_buf;
+  localtime_s(&tm_buf, &t);
+  struct tm* tm= &tm_buf;
+#else
+  struct tm tm_buf;
+  struct tm* tm= localtime_r(&t, &tm_buf);
+#endif
+  if(tm == NULL || strftime(out, out_size, "%Y-%m-%d %H:%M", tm) == 0) {
+    snprintf(out, out_size, "%lld", mtime);
+  }
+}
+
+static int format_long_entry(const struct arg_processed* argout,
+                             const struct entry_info* info, const char* path,
+                             char* out, size_t out_size)
+{
+  char modes[11];
+  format_mode_string(info->has_stat ? info->mode : 0, info->kind, modes);
+  char time_buf[32];
+  format_mtime(info->mtime, time_buf, sizeof(time_buf));
+  unsigned long long nlink= info->has_stat ? info->nlink : 1;
+  unsigned long long size = info->has_stat ? info->size : 0;
+  int written;
+  if(argout->show_owner) {
+    char owner[64];
+    char group[64];
+    uid_to_name(info->uid, owner, sizeof(owner));
+    gid_to_name(info->gid, group, sizeof(group));
+    written= snprintf(out, out_size, "%s %3llu %s %s %10llu %s %s", modes,
+                      nlink, owner, group, size, time_buf, path);
+  } else {
+    written= snprintf(out, out_size, "%s %3llu %10llu %s %s", modes, nlink,
+                      size, time_buf, path);
+  }
+  return written < 0 || (size_t)written >= out_size;
+}
+
+static size_t path_parent_len(const char* path)
+{
+  const char* slash= strrchr(path, '/');
+  if(slash == NULL) return 0;
+  if(slash == path) return 1;
+  return (size_t)(slash - path);
+}
+
+static size_t path_stem_len(const char* name)
+{
+  const char* dot= strrchr(name, '.');
+  if(dot == NULL || dot == name) return strlen(name);
+  return (size_t)(dot - name);
+}
+
+static int format_entry_template(const char* fmt, const char* full,
+                                 const char* name, char* out, size_t out_size)
+{
+  size_t used= 0;
+  for(const char* p= fmt; *p != '\0';) {
+    if(*p == '{') {
+      const char* close= strchr(p + 1, '}');
+      if(close != NULL) {
+        size_t      tlen= (size_t)(close - (p + 1));
+        const char* tok = p + 1;
+        if(tlen == 0 || (tlen == 4 && memcmp(tok, "path", 4) == 0)) {
+          if(append_str(out, out_size, &used, full) != 0) return 1;
+        } else if((tlen == 1 && tok[0] == '/') ||
+                  (tlen == 4 && memcmp(tok, "name", 4) == 0)) {
+          if(append_str(out, out_size, &used, name) != 0) return 1;
+        } else if((tlen == 2 && memcmp(tok, "//", 2) == 0) ||
+                  (tlen == 3 && memcmp(tok, "dir", 3) == 0)) {
+          size_t plen= path_parent_len(full);
+          if(plen == 0) {
+            if(append_bytes(out, out_size, &used, ".", 1) != 0) return 1;
+          } else if(append_bytes(out, out_size, &used, full, plen) != 0) {
+            return 1;
+          }
+        } else if((tlen == 2 && memcmp(tok, "/.", 2) == 0) ||
+                  (tlen == 4 && memcmp(tok, "stem", 4) == 0)) {
+          size_t slen= path_stem_len(name);
+          if(append_bytes(out, out_size, &used, name, slen) != 0) return 1;
+        } else if(tlen == 1 && tok[0] == '.') {
+          size_t flen= strlen(full);
+          size_t parent= path_parent_len(full);
+          size_t base_off= parent == 0 ? 0 : parent + (parent == 1 ? 0 : 1);
+          size_t baselen= flen - base_off;
+          size_t slen   = path_stem_len(full + base_off);
+          if(slen > baselen) slen= baselen;
+          if(append_bytes(out, out_size, &used, full, base_off + slen) != 0) {
+            return 1;
+          }
+        } else {
+          if(append_bytes(out, out_size, &used, p,
+                          (size_t)(close + 1 - p)) != 0) {
+            return 1;
+          }
+        }
+        p= close + 1;
+        continue;
+      }
+    } else if(*p == '}' && p[1] == '}') {
+      if(append_bytes(out, out_size, &used, "}", 1) != 0) return 1;
+      p+= 2;
+      continue;
+    }
+    if(append_bytes(out, out_size, &used, p, 1) != 0) return 1;
+    p++;
+  }
+  return 0;
+}
+
+static int write_hyperlink_line(struct search_shared* shared,
+                                struct out_buf* out, const char* full,
+                                const char* color)
+{
+  char abs[PATH_MAX];
+  size_t used= 0;
+  if(full[0] == PATH_SEP) {
+    if(append_str(abs, sizeof(abs), &used, full) != 0) return 1;
+  } else {
+    if(append_str(abs, sizeof(abs), &used, shared->cwd) != 0) return 1;
+    if(used > 0 && abs[used - 1] != PATH_SEP) {
+      if(append_bytes(abs, sizeof(abs), &used, &(char){PATH_SEP}, 1) != 0) {
+        return 1;
+      }
+    }
+    if(append_str(abs, sizeof(abs), &used, full) != 0) return 1;
+  }
+
+  char line[PATH_MAX + 128];
+  size_t pos= 0;
+  if(append_str(line, sizeof(line), &pos, "\x1b]8;;file://") != 0) return 1;
+  if(append_str(line, sizeof(line), &pos, abs) != 0) return 1;
+  if(append_str(line, sizeof(line), &pos, "\x1b\\") != 0) return 1;
+  if(append_str(line, sizeof(line), &pos, full) != 0) return 1;
+  if(append_str(line, sizeof(line), &pos, "\x1b]8;;\x1b\\") != 0) {
+    return 1;
+  }
+  return out_line(out, line, pos, color, shared->theme.reset);
+}
+
 static int process_entry(const struct arg_processed* argout, const char* name,
                          const struct entry_info* info,
                          const char* dir_path, size_t dir_len, int dir_depth,
                          const int* ignore_groups, int ignore_group_count,
-                         struct search_shared* shared, struct out_buf* out)
+                         struct search_shared* shared, struct out_buf* out,
+                         const struct queue_task_meta* meta)
 {
   if(strcmp(name, ".") == 0 || strcmp(name, "..") == 0) return 0;
   if(search_should_abort(shared)) return 0;
@@ -1280,12 +1721,10 @@ static int process_entry(const struct arg_processed* argout, const char* name,
   int entry_depth= dir_depth + 1;
 
   const char* match_target= name;
-  if(argout->full_path ||
-     (argout->use_glob && strchr(argout->search_regex, '/') != NULL)) {
-    match_target= relative;
-  }
+  if(should_match_relative_path(argout)) match_target= relative;
 
-  if(filters_match(argout, info, shared->now) &&
+  if(entry_depth >= argout->min_depth &&
+     filters_match(argout, info, shared->now) &&
      extension_matches(argout, name) && should_print(argout, match_target) &&
      reserve_result(shared)) {
     char   full[PATH_MAX];
@@ -1298,11 +1737,54 @@ static int process_entry(const struct arg_processed* argout, const char* name,
         } else {
           if(run_command(argout, full) != 0) return 1;
         }
-      } else {
+      } else if(argout->format == NULL && !argout->long_listing &&
+                !argout->quoted && !argout->sort_output &&
+                !argout->hyperlink) {
         const char* color=
             shared->use_color ? entry_color(&shared->theme, info, name) : NULL;
         if(out_line(out, full, full_len, color, shared->theme.reset) != 0) {
           return 1;
+        }
+      } else {
+        char        line[PATH_MAX * 2 + 256];
+        const char* display   = full;
+        size_t      display_len= full_len;
+        bool        plain_color= true;
+
+        if(argout->format != NULL) {
+          if(format_entry_template(argout->format, full, name, line,
+                                   sizeof(line)) != 0) {
+            return 1;
+          }
+          display    = line;
+          display_len= strlen(line);
+          plain_color= false;
+        } else if(argout->long_listing) {
+          if(format_long_entry(argout, info, full, line, sizeof(line)) != 0) {
+            return 1;
+          }
+          display    = line;
+          display_len= strlen(line);
+          plain_color= false;
+        } else if(argout->quoted) {
+          if(quote_path(full, line, sizeof(line)) != 0) return 1;
+          display    = line;
+          display_len= strlen(line);
+        }
+
+        if(argout->sort_output) {
+          if(!collect_result_line(shared, display, display_len)) return 1;
+        } else if(argout->hyperlink && plain_color && !argout->quoted) {
+          if(write_hyperlink_line(shared, out, full, NULL) != 0) return 1;
+        } else {
+          const char* color=
+              (shared->use_color && plain_color)
+                  ? entry_color(&shared->theme, info, name)
+                  : NULL;
+          if(out_line(out, display, display_len, color, shared->theme.reset) !=
+             0) {
+            return 1;
+          }
         }
       }
     }
@@ -1314,8 +1796,9 @@ static int process_entry(const struct arg_processed* argout, const char* name,
     size_t child_len;
     if(join_path(dir_path, dir_len, name, child, sizeof(child), &child_len) ==
        0) {
-      // Silently skip if the fixed stack is full; keep draining existing entries.
-      queue_push_task(shared, child, entry_depth);
+      struct queue_task_meta child_meta= *meta;
+      child_meta.depth= entry_depth;
+      queue_push_task(shared, child, &child_meta);
     }
   }
   return 0;
@@ -1370,7 +1853,9 @@ static void fill_info_linux(const struct arg_processed* argout, int fd,
                   argout->has_changed_before;
   bool need_stat= d->d_type == DT_UNKNOWN ||
                   (argout->type_mask & (FILTER_EXECUTABLE | FILTER_EMPTY)) ||
-                  (use_color && d->d_type == DT_REG) || need_meta;
+                  (use_color && d->d_type == DT_REG) || need_meta ||
+                  argout->long_listing || argout->show_owner ||
+                  argout->format != NULL;
   if(need_stat) {
     struct stat st;
     if(fstatat(fd, d->d_name, &st, AT_SYMLINK_NOFOLLOW) == 0) {
@@ -1392,10 +1877,12 @@ static void fill_info_linux(const struct arg_processed* argout, int fd,
 
 static int process_dir_linux(const struct arg_processed* argout, int fd,
                              const char* dir_path, int dir_depth,
-                             struct search_shared* shared, struct out_buf* out)
+                             struct search_shared* shared, struct out_buf* out,
+                             const struct queue_task_meta* meta)
 {
   char   raw_buf[RAW_BUF_SIZE];
   size_t dir_len= strlen(dir_path);
+  struct queue_task_meta dir_meta= *meta;
   load_dir_ignores_fd(shared, fd, dir_path);
   int ignore_groups[MAX_IGNORE_GROUPS];
   int ignore_group_count= 0;
@@ -1421,7 +1908,8 @@ static int process_dir_linux(const struct arg_processed* argout, int fd,
       struct entry_info info;
       fill_info_linux(argout, fd, d, shared->use_color, &info);
       if(process_entry(argout, d->d_name, &info, dir_path, dir_len, dir_depth,
-                       ignore_groups, ignore_group_count, shared, out) != 0) {
+                       ignore_groups, ignore_group_count, shared, out,
+                       &dir_meta) != 0) {
         return 1;
       }
       buf_pos+= d->d_reclen;
@@ -1452,11 +1940,13 @@ static long long win_filetime_to_unix(const FILETIME* ft)
 
 static int process_dir_win(const struct arg_processed* argout,
                            const char* dir_path, int dir_depth,
-                           struct search_shared* shared, struct out_buf* out)
+                           struct search_shared* shared, struct out_buf* out,
+                           const struct queue_task_meta* meta)
 {
   char   pattern[PATH_MAX];
   size_t dir_len= strlen(dir_path);
   size_t pattern_len;
+  struct queue_task_meta dir_meta= *meta;
   load_dir_ignores(shared, dir_path);
   int ignore_groups[MAX_IGNORE_GROUPS];
   int ignore_group_count= 0;
@@ -1499,7 +1989,7 @@ static int process_dir_win(const struct arg_processed* argout,
 
     if(process_entry(argout, data.cFileName, &info, dir_path, dir_len,
                      dir_depth, ignore_groups, ignore_group_count, shared,
-                     out) != 0) {
+                     out, &dir_meta) != 0) {
       FindClose(handle);
       return 1;
     }
@@ -1553,7 +2043,9 @@ static void fill_info_apple(const struct arg_processed* argout, int fd,
                   argout->has_changed_before;
   bool need_stat= d->d_type == DT_UNKNOWN ||
                   (argout->type_mask & (FILTER_EXECUTABLE | FILTER_EMPTY)) ||
-                  (use_color && d->d_type == DT_REG) || need_meta;
+                  (use_color && d->d_type == DT_REG) || need_meta ||
+                  argout->long_listing || argout->show_owner ||
+                  argout->format != NULL;
   if(need_stat) {
     struct stat st;
     if(fstatat(fd, d->d_name, &st, AT_SYMLINK_NOFOLLOW) == 0) {
@@ -1575,9 +2067,11 @@ static void fill_info_apple(const struct arg_processed* argout, int fd,
 
 static int process_dir_apple(const struct arg_processed* argout, DIR* dir,
                              int fd, const char* dir_path, int dir_depth,
-                             struct search_shared* shared, struct out_buf* out)
+                             struct search_shared* shared, struct out_buf* out,
+                             const struct queue_task_meta* meta)
 {
   size_t dir_len= strlen(dir_path);
+  struct queue_task_meta dir_meta= *meta;
   load_dir_ignores_fd(shared, fd, dir_path);
   int ignore_groups[MAX_IGNORE_GROUPS];
   int ignore_group_count= 0;
@@ -1599,7 +2093,8 @@ static int process_dir_apple(const struct arg_processed* argout, DIR* dir,
     struct entry_info info;
     fill_info_apple(argout, fd, d, shared->use_color, &info);
     if(process_entry(argout, d->d_name, &info, dir_path, dir_len, dir_depth,
-                     ignore_groups, ignore_group_count, shared, out) != 0) {
+                     ignore_groups, ignore_group_count, shared, out,
+                     &dir_meta) != 0) {
       return 1;
     }
   }
@@ -1616,37 +2111,52 @@ static void worker_run(struct search_shared* shared)
   local_args.scratch= NULL;
 
   // Regex scratch space is per-worker; matching allocates nothing.
-  if(local_args.regex != NULL) {
-    local_args.scratch= regex_scratch_create(local_args.regex);
-    if(local_args.scratch == NULL) {
+  for(int i= 0; i < local_args.pattern_count; ++i) {
+    local_args.patterns[i].scratch= NULL;
+    if(local_args.patterns[i].kind != MATCH_REGEX) continue;
+    local_args.patterns[i].scratch=
+        regex_scratch_create(local_args.patterns[i].regex);
+    if(local_args.patterns[i].scratch == NULL) {
+      for(int j= 0; j < i; ++j) {
+        if(local_args.patterns[j].scratch != NULL) {
+          regex_scratch_destroy(local_args.patterns[j].scratch);
+          local_args.patterns[j].scratch= NULL;
+        }
+      }
       queue_mark_failed(shared);
       return;
     }
   }
 
   for(;;) {
-    char               current[PATH_MAX];
-    int                depth;
-    struct work_queue* queue= &shared->queue;
+    char                  current[PATH_MAX];
+    struct queue_task_meta meta;
+    int                   depth;
+    struct work_queue*    queue= &shared->queue;
 
     queue_lock(queue);
 #ifdef _WIN32
-    while(queue->stack.depth == 0 && !queue->stop) {
+    while(queue->stack.depth == 0 && queue->overflow_count == 0 &&
+          !queue->stop) {
       SleepConditionVariableCS(&queue->cond, &queue->mutex, INFINITE);
     }
 #else
-    while(queue->stack.depth == 0 && !queue->stop) {
+    while(queue->stack.depth == 0 && queue->overflow_count == 0 &&
+          !queue->stop) {
       pthread_cond_wait(&queue->cond, &queue->mutex);
     }
 #endif
-    if(queue->stop || queue->stack.depth == 0) {
+    if(queue->stop ||
+       (queue->stack.depth == 0 && queue->overflow_count == 0)) {
       queue_unlock(queue);
       break;
     }
-    if(stack_pop(&queue->stack, current, sizeof(current), &depth) != 0) {
+    if(stack_pop_meta(&queue->stack, current, sizeof(current), &meta) != 0 &&
+       overflow_pop(queue, current, sizeof(current), &meta) != 0) {
       queue_unlock(queue);
       break;
     }
+    depth= meta.depth;
     queue->busy++;
     queue_unlock(queue);
 
@@ -1658,24 +2168,29 @@ static void worker_run(struct search_shared* shared)
       perror(current[0] ? current : ".");
     } else {
       bool skip= false;
-      if(local_args.follow_links) {
-        struct stat st;
-        if(fstat(fd, &st) == 0) {
-          queue_lock(queue);
-          skip= visited_seen_or_add(shared, (uint64_t)st.st_dev,
-                                    (uint64_t)st.st_ino);
-          queue_unlock(queue);
-        }
+      struct stat st;
+      bool need_dir_stat= local_args.one_file_system || local_args.follow_links;
+      bool have_stat= need_dir_stat && fstat(fd, &st) == 0;
+      if(have_stat && local_args.one_file_system && meta.root_dev != 0 &&
+         (uint64_t)st.st_dev != meta.root_dev) {
+        skip= true;
+      }
+      if(!skip && local_args.follow_links && have_stat) {
+        queue_lock(queue);
+        skip= visited_seen_or_add(shared, (uint64_t)st.st_dev,
+                                  (uint64_t)st.st_ino);
+        queue_unlock(queue);
       }
       if(skip) {
         rc= 0;
       } else {
-        rc= process_dir_linux(&local_args, fd, current, depth, shared, &out);
+        rc= process_dir_linux(&local_args, fd, current, depth, shared, &out,
+                              &meta);
       }
       close(fd);
     }
 #elif defined(_WIN32)
-    rc= process_dir_win(&local_args, current, depth, shared, &out);
+    rc= process_dir_win(&local_args, current, depth, shared, &out, &meta);
 #elif defined(__APPLE__)
     const char* path= current[0] ? current : ".";
     DIR*        dir = opendir(path);
@@ -1683,20 +2198,24 @@ static void worker_run(struct search_shared* shared)
       perror(path);
     } else {
       bool skip= false;
-      if(local_args.follow_links) {
-        struct stat st;
-        if(fstat(dirfd(dir), &st) == 0) {
-          queue_lock(queue);
-          skip= visited_seen_or_add(shared, (uint64_t)st.st_dev,
-                                    (uint64_t)st.st_ino);
-          queue_unlock(queue);
-        }
+      struct stat st;
+      bool need_dir_stat= local_args.one_file_system || local_args.follow_links;
+      bool have_stat= need_dir_stat && fstat(dirfd(dir), &st) == 0;
+      if(have_stat && local_args.one_file_system && meta.root_dev != 0 &&
+         (uint64_t)st.st_dev != meta.root_dev) {
+        skip= true;
+      }
+      if(!skip && local_args.follow_links && have_stat) {
+        queue_lock(queue);
+        skip= visited_seen_or_add(shared, (uint64_t)st.st_dev,
+                                  (uint64_t)st.st_ino);
+        queue_unlock(queue);
       }
       if(skip) {
         rc= 0;
       } else {
         rc= process_dir_apple(&local_args, dir, dirfd(dir), current, depth,
-                              shared, &out);
+                              shared, &out, &meta);
       }
       closedir(dir);
     }
@@ -1707,7 +2226,8 @@ static void worker_run(struct search_shared* shared)
     queue_lock(queue);
     queue->busy--;
     if(rc != 0) queue->failed= true;
-    if(queue->stack.depth == 0 && queue->busy == 0) {
+    if(queue->stack.depth == 0 && queue->overflow_count == 0 &&
+       queue->busy == 0) {
       queue->stop= true;
       queue_signal(queue);
     }
@@ -1715,16 +2235,23 @@ static void worker_run(struct search_shared* shared)
   }
 
   if(out_flush(&out) != 0) queue_mark_failed(shared);
-  if(local_args.scratch) regex_scratch_destroy(local_args.scratch);
+  for(int i= 0; i < local_args.pattern_count; ++i) {
+    if(local_args.patterns[i].scratch != NULL) {
+      regex_scratch_destroy(local_args.patterns[i].scratch);
+      local_args.patterns[i].scratch= NULL;
+    }
+  }
 }
 
 static void load_global_ignores(struct search_shared* shared)
 {
-  if(shared->argout->no_ignore) return;
+  const struct arg_processed* argout= shared->argout;
+  if(argout->no_ignore) return;
 
-  for(int i= 0; i < shared->argout->ignore_file_count; ++i) {
-    load_ignore_file(shared, shared->argout->ignore_files[i], "");
+  for(int i= 0; i < argout->ignore_file_count; ++i) {
+    load_ignore_file(shared, argout->ignore_files[i], "");
   }
+  if(!argout->read_ignore_files) return;
 
   char path[PATH_MAX];
   const char* xdg= getenv("XDG_CONFIG_HOME");
@@ -1768,7 +2295,7 @@ static int read_batch(const struct arg_processed* argout)
   atomic_init(&shared.abort_search, false);
   init_ignore_store();
 
-  if(argout->absolute_path) {
+  if(argout->absolute_path || argout->hyperlink) {
     if(getcwd(shared.cwd, sizeof(shared.cwd)) == NULL) {
       perror("getcwd");
       return 1;
@@ -1787,7 +2314,23 @@ static int read_batch(const struct arg_processed* argout)
 
   load_global_ignores(&shared);
 
-  if(stack_push(&shared.queue.stack, "", 0) != 0) {
+  int root_count= argout->search_path_count > 0 ? argout->search_path_count : 1;
+  bool roots_ok= true;
+  for(int i= 0; i < root_count; ++i) {
+    const char* root= argout->search_path_count > 0 ? argout->search_paths[i] : "";
+    struct stat st;
+    struct queue_task_meta meta= {0};
+    meta.depth     = 0;
+    meta.root_index= i;
+    if(stat(root[0] ? root : ".", &st) == 0) {
+      meta.root_dev= (uint64_t)st.st_dev;
+    }
+    if(stack_push_meta(&shared.queue.stack, root, &meta) != 0) {
+      roots_ok= false;
+      break;
+    }
+  }
+  if(!roots_ok) {
 #ifdef _WIN32
     DeleteCriticalSection(&shared.ignore_mutex);
     DeleteCriticalSection(&shared.queue.mutex);
@@ -1809,16 +2352,22 @@ static int read_batch(const struct arg_processed* argout)
       CloseHandle(shared.queue.workers[i]);
     }
   }
+  overflow_free_all(&shared.queue);
   DeleteCriticalSection(&shared.ignore_mutex);
   DeleteCriticalSection(&shared.queue.mutex);
 #else
   for(int i= 0; i < shared.queue.num_workers; ++i) {
     pthread_join(shared.queue.workers[i], NULL);
   }
+  overflow_free_all(&shared.queue);
   pthread_mutex_destroy(&shared.ignore_mutex);
   pthread_cond_destroy(&shared.queue.cond);
   pthread_mutex_destroy(&shared.queue.mutex);
 #endif
+
+  if(argout->sort_output && flush_sorted_lines(&shared, argout) != 0) {
+    shared.queue.failed= true;
+  }
 
   int rc= shared.queue.failed ? 1 : 0;
   if(argout->exec_batch && argout->exec_argc > 0 && shared.batch_count > 0) {

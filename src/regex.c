@@ -966,6 +966,24 @@ static bool needs_regex(const char* pattern)
   return strpbrk(pattern, ".^$*+?()[]{}|\\") != NULL;
 }
 
+static bool literal_match(const char* pattern, const char* text,
+                          bool case_insensitive)
+{
+  if(!case_insensitive) return strstr(text, pattern) != NULL;
+  size_t plen= strlen(pattern);
+  if(plen == 0) return true;
+  for(const char* p= text; *p != '\0'; ++p) {
+    size_t i= 0;
+    while(i < plen && p[i] != '\0' &&
+          tolower((unsigned char)p[i]) ==
+              tolower((unsigned char)pattern[i])) {
+      i++;
+    }
+    if(i == plen) return true;
+  }
+  return false;
+}
+
 static bool fuzzy_match(const char* pattern, const char* text,
                         bool case_insensitive)
 {
@@ -1214,61 +1232,120 @@ void fs_regex_free(struct fs_regex* re)
   free_compiled_regex(re);
 }
 
-int compile_regex(struct arg_processed* argout)
+static int compile_match_pattern(struct arg_processed* argout,
+                                 struct match_pattern* mp, const char* text)
 {
-  if(argout->case_mode == CASE_SENSITIVE) {
-    argout->case_insensitive= false;
-  } else if(argout->case_mode == CASE_INSENSITIVE) {
-    argout->case_insensitive= true;
+  memset(mp, 0, sizeof(*mp));
+  mp->text= text;
+  if(argout->case_mode == CASE_INSENSITIVE) {
+    mp->case_insensitive= true;
+  } else if(argout->case_mode == CASE_SENSITIVE) {
+    mp->case_insensitive= false;
   } else {
-    // Smart case: uppercase in the pattern means case-sensitive.
-    argout->case_insensitive= !pattern_has_upper(argout->search_regex);
+    mp->case_insensitive= !pattern_has_upper(text);
   }
 
   if(argout->use_glob) {
-    argout->use_fuzzy= false;
+    mp->kind= MATCH_GLOB;
+    return 0;
+  }
+  if(argout->fixed_strings) {
+    mp->kind= MATCH_LITERAL;
+    return 0;
+  }
+  if(!needs_regex(text)) {
+    mp->kind= MATCH_FUZZY;
     return 0;
   }
 
-  if(!needs_regex(argout->search_regex)) {
-    argout->use_fuzzy= true;
-    return 0;
-  }
-
-  argout->use_fuzzy= false;
+  mp->kind = MATCH_REGEX;
   const char* error= NULL;
-  struct fs_regex* re= compile_regex_impl(argout->search_regex,
-                                          argout->case_insensitive, false,
-                                          &error);
-  if(re == NULL) {
+  mp->regex= compile_regex_impl(text, mp->case_insensitive, false, &error);
+  if(mp->regex == NULL) {
     fprintf(stderr, "Invalid regex: %s\n",
             error != NULL ? error : "parse error");
     return 1;
   }
-  argout->regex= re;
   return 0;
+}
+
+int compile_regex(struct arg_processed* argout)
+{
+  argout->pattern_count  = 0;
+  argout->use_fuzzy      = false;
+  argout->use_literal    = false;
+
+  int count= 1 + argout->and_pattern_count;
+  if(count > MAX_MATCH_PATTERNS) count= MAX_MATCH_PATTERNS;
+  for(int i= 0; i < count; ++i) {
+    const char* text= i == 0 ? argout->search_regex : argout->and_patterns[i - 1];
+    argout->pattern_count= i + 1;
+    if(compile_match_pattern(argout, &argout->patterns[i], text) != 0) {
+      return 1;
+    }
+  }
+  if(argout->pattern_count > 0) {
+    argout->case_insensitive= argout->patterns[0].case_insensitive;
+    argout->use_literal     = argout->patterns[0].kind == MATCH_LITERAL;
+    argout->use_fuzzy       = argout->patterns[0].kind == MATCH_FUZZY;
+  }
+  argout->match_relative_path= argout->full_path;
+  for(int i= 0; i < argout->pattern_count && !argout->match_relative_path;
+      ++i) {
+    if(argout->patterns[i].kind == MATCH_GLOB &&
+       strchr(argout->patterns[i].text, '/') != NULL) {
+      argout->match_relative_path= true;
+    }
+  }
+  return 0;
+}
+
+static bool match_pattern(const struct match_pattern* mp, const char* text)
+{
+  switch(mp->kind) {
+  case MATCH_GLOB:
+    return fs_glob_match(mp->text, text, mp->case_insensitive);
+  case MATCH_LITERAL:
+    return literal_match(mp->text, text, mp->case_insensitive);
+  case MATCH_FUZZY:
+    return fuzzy_match(mp->text, text, mp->case_insensitive);
+  case MATCH_REGEX:
+    if(mp->regex == NULL || mp->scratch == NULL) return false;
+    return regex_matches_raw(mp->regex, text, strlen(text), mp->scratch);
+  }
+  return false;
 }
 
 bool should_print(const struct arg_processed* argout, const char* text)
 {
-  if(argout->use_glob) {
-    return fs_glob_match(argout->search_regex, text,
-                         argout->case_insensitive);
+  if(argout->pattern_count == 0) return true;
+  if(argout->pattern_count == 1 &&
+     argout->patterns[0].kind == MATCH_FUZZY) {
+    return fuzzy_match(argout->patterns[0].text, text,
+                       argout->patterns[0].case_insensitive);
   }
-
-  if(argout->use_fuzzy) {
-    return fuzzy_match(argout->search_regex, text, argout->case_insensitive);
+  for(int i= 0; i < argout->pattern_count; ++i) {
+    if(!match_pattern(&argout->patterns[i], text)) return false;
   }
+  return true;
+}
 
-  if(argout->regex == NULL || argout->scratch == NULL) return false;
-  return regex_matches_raw(argout->regex, text, strlen(text),
-                           argout->scratch);
+bool should_match_relative_path(const struct arg_processed* argout)
+{
+  return argout->match_relative_path;
 }
 
 void free_regex(struct arg_processed* argout)
 {
-  if(argout->scratch != NULL) regex_scratch_destroy(argout->scratch);
-  if(argout->regex != NULL) free_compiled_regex(argout->regex);
-  argout->scratch= NULL;
-  argout->regex  = NULL;
+  for(int i= 0; i < argout->pattern_count; ++i) {
+    if(argout->patterns[i].scratch != NULL) {
+      regex_scratch_destroy(argout->patterns[i].scratch);
+      argout->patterns[i].scratch= NULL;
+    }
+    if(argout->patterns[i].regex != NULL) {
+      free_compiled_regex(argout->patterns[i].regex);
+      argout->patterns[i].regex= NULL;
+    }
+  }
+  argout->pattern_count= 0;
 }

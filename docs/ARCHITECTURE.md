@@ -77,7 +77,10 @@ nothing and has no cross-thread mutable state.
   - executable or empty type filters
   - color is enabled for regular files
   - size or time filters are active
-- Loads ignore files relative to the open directory fd with `openat`/`fdopen`.
+- Loads per-directory ignore files relative to the open directory fd with
+  `openat`/`fdopen` only when `--read-ignore-files` is enabled. By default no
+  per-directory ignore probes are issued and no Git-work-tree detection is
+  performed.
 
 ### macOS
 
@@ -153,6 +156,9 @@ Ignore support is designed for low overhead and fixed memory:
 
 The first pass adds default hidden filtering and the built-in ignored
 directory list. Ignore files are only loaded when `--no-ignore` is not set.
+Per-directory `.gitignore`, `.ignore`, and `.fdignore` files (and global Git
+ignore files) additionally require `--read-ignore-files`; custom
+`--ignore-file` inputs are loaded whenever `--no-ignore` is not set.
 
 ## Symlink cycle detection
 
