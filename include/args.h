@@ -3,15 +3,29 @@
 
 #include <stdbool.h>
 
-#define MAX_EXTENSIONS   64
-#define MAX_IGNORE_FILES 32
+#define MAX_EXTENSIONS        64
+#define MAX_IGNORE_FILES      32
+#define MAX_AND_PATTERNS      16
+#define MAX_EXCLUDE_PATTERNS  64
+#define MAX_IGNORE_CONTAINS   32
+#define MAX_SEARCH_PATHS      64
+#define MAX_MATCH_PATTERNS    (MAX_AND_PATTERNS + 1)
 
 enum ColorMode { COLOR_AUTO, COLOR_ALWAYS, COLOR_NEVER };
 enum CaseMode { CASE_SMART, CASE_SENSITIVE, CASE_INSENSITIVE };
+enum MatchKind { MATCH_FUZZY, MATCH_GLOB, MATCH_LITERAL, MATCH_REGEX };
 
 struct fs_regex;
 struct fs_regex_scratch;
 struct find_program;
+
+struct match_pattern {
+  const char*                    text;
+  enum MatchKind                 kind;
+  bool                           case_insensitive;
+  struct fs_regex*               regex;
+  struct fs_regex_scratch*       scratch;
+};
 
 enum TypeFilter {
   FILTER_FILE       = 1u << 0,
@@ -35,9 +49,12 @@ struct arg_processed {
   bool            no_ignore;
   bool            use_fuzzy;
   bool            use_glob;
+  bool            use_literal;
+  bool            fixed_strings;
   bool            full_path;
   bool            case_insensitive;
   int             max_depth;
+  int             min_depth;
   int             threads;
   int             max_results;
 
@@ -46,6 +63,31 @@ struct arg_processed {
   bool            absolute_path;
   bool            print0;
   bool            find_mode;
+  bool            one_file_system;
+  bool            long_listing;
+  bool            show_owner;
+  bool            sort_output;
+  bool            quoted;
+  bool            hyperlink;
+  bool            match_relative_path;
+
+  char*           format;
+  char*           completions;
+
+  char*           and_patterns[MAX_AND_PATTERNS];
+  int             and_pattern_count;
+
+  char*           exclude_patterns[MAX_EXCLUDE_PATTERNS];
+  int             exclude_pattern_count;
+
+  char*           ignore_contains[MAX_IGNORE_CONTAINS];
+  int             ignore_contain_count;
+
+  char*           search_paths[MAX_SEARCH_PATHS];
+  int             search_path_count;
+
+  struct match_pattern patterns[MAX_MATCH_PATTERNS];
+  int                  pattern_count;
 
   char* extensions[MAX_EXTENSIONS];
   int   extension_count;

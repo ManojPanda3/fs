@@ -13,6 +13,7 @@ bool fs_regex_matches(const struct fs_regex* re, const char* text,
                       struct fs_regex_scratch* scratch);
 void fs_regex_free(struct fs_regex* re);
 bool should_print(const struct arg_processed* argout, const char* text);
+bool should_match_relative_path(const struct arg_processed* argout);
 bool fs_glob_match(const char* pattern, const char* text, bool case_insensitive);
 void free_regex(struct arg_processed* argout);
 
