@@ -1737,6 +1737,14 @@ static int process_entry(const struct arg_processed* argout, const char* name,
         } else {
           if(run_command(argout, full) != 0) return 1;
         }
+      } else if(argout->format == NULL && !argout->long_listing &&
+                !argout->quoted && !argout->sort_output &&
+                !argout->hyperlink) {
+        const char* color=
+            shared->use_color ? entry_color(&shared->theme, info, name) : NULL;
+        if(out_line(out, full, full_len, color, shared->theme.reset) != 0) {
+          return 1;
+        }
       } else {
         char        line[PATH_MAX * 2 + 256];
         const char* display   = full;
@@ -2157,7 +2165,8 @@ static void worker_run(struct search_shared* shared)
     } else {
       bool skip= false;
       struct stat st;
-      bool have_stat= fstat(fd, &st) == 0;
+      bool need_dir_stat= local_args.one_file_system || local_args.follow_links;
+      bool have_stat= need_dir_stat && fstat(fd, &st) == 0;
       if(have_stat && local_args.one_file_system && meta.root_dev != 0 &&
          (uint64_t)st.st_dev != meta.root_dev) {
         skip= true;
@@ -2186,7 +2195,8 @@ static void worker_run(struct search_shared* shared)
     } else {
       bool skip= false;
       struct stat st;
-      bool have_stat= fstat(dirfd(dir), &st) == 0;
+      bool need_dir_stat= local_args.one_file_system || local_args.follow_links;
+      bool have_stat= need_dir_stat && fstat(dirfd(dir), &st) == 0;
       if(have_stat && local_args.one_file_system && meta.root_dev != 0 &&
          (uint64_t)st.st_dev != meta.root_dev) {
         skip= true;

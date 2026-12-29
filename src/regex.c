@@ -1319,6 +1319,11 @@ static bool match_pattern(const struct match_pattern* mp, const char* text)
 bool should_print(const struct arg_processed* argout, const char* text)
 {
   if(argout->pattern_count == 0) return true;
+  if(argout->pattern_count == 1 &&
+     argout->patterns[0].kind == MATCH_FUZZY) {
+    return fuzzy_match(argout->patterns[0].text, text,
+                       argout->patterns[0].case_insensitive);
+  }
   for(int i= 0; i < argout->pattern_count; ++i) {
     if(!match_pattern(&argout->patterns[i], text)) return false;
   }
